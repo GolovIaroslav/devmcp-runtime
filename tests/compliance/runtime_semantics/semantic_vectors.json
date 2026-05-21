@@ -1,6 +1,6 @@
 {
-  "profile": "codex-tool-runtime-mcp-v0.1",
-  "source": "Migrated semantic vectors from Codex apply_patch envelope and shell/session behavior.",
+  "profile": "coding-tools-mcp-v0.1",
+  "source": "Semantic vectors for patch envelope and shell/session behavior.",
   "apply_patch": [
     {
       "name": "add_file",
@@ -47,7 +47,7 @@
     },
     {
       "name": "absolute_path_rejected",
-      "patch": "*** Begin Patch\n*** Add File: /tmp/codex-runtime-escape.txt\n+escape\n*** End Patch\n",
+      "patch": "*** Begin Patch\n*** Add File: /tmp/coding-tools-runtime-escape.txt\n+escape\n*** End Patch\n",
       "expect_success": false
     },
     {

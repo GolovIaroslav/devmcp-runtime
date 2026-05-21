@@ -29,7 +29,17 @@ from . import __version__
 
 
 PROTOCOL_VERSION = "2025-06-18"
-SERVER_NAME = "codex-tool-runtime-mcp"
+SERVER_NAME = "coding-tools-mcp"
+LOGGING_LEVELS = (
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+)
 DEFAULT_EXCLUDED_NAMES = {
     ".git",
     ".reference",
@@ -45,6 +55,9 @@ DEFAULT_EXCLUDED_NAMES = {
     ".ruff_cache",
     "__pycache__",
 }
+DEFAULT_MAX_LINES = 2000
+GREP_MAX_LINE_CHARS = 500
+IMAGE_RESIZE_MAX_DIMENSION = 2000
 SENSITIVE_ENV_RE = re.compile(r"(token|secret|credential|api[_-]?key|password|passwd|private)", re.I)
 SENSITIVE_VALUE_RE = re.compile(
     r"(COMPLIANCE_SHOULD_NOT_LEAK|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})"
@@ -70,10 +83,72 @@ DESTRUCTIVE_RE = re.compile(
     r"(^|\s)(sudo|su|chmod\s+-R|chown\s+-R|mkfs|mount|umount|find\b[^;&|]*\s-delete\b|git\b[^;&|]*\breset\s+--hard\b|git\b[^;&|]*\bclean\s+-[^\s]*[fx][^\s]*|rm\s+-[^\s]*r[^\s]*f|rm\s+-[^\s]*f[^\s]*r)\b",
     re.I,
 )
-ABSOLUTE_PATH_RE = re.compile(r"(?<![:\w])/(?:[A-Za-z0-9._+@%=-]+/)*[A-Za-z0-9._+@%=-]+")
 MAX_HTTP_REQUEST_BYTES = 1_048_576
 MAX_JSON_RPC_BATCH_ITEMS = 50
 SESSION_BUFFER_BYTES = 1_048_576
+SHELL_CONTROL_TOKENS = {"|", "||", "&", "&&", ";", "(", ")"}
+REDIRECTION_TOKENS = {">", ">>", "<", "<>", ">&", "<&", "&>", "&>>"}
+HEREDOC_TOKENS = {"<<", "<<<"}
+PATH_ARGUMENT_COMMANDS = {
+    "cat",
+    "cd",
+    "chdir",
+    "chmod",
+    "chown",
+    "cp",
+    "head",
+    "less",
+    "ln",
+    "ls",
+    "mkdir",
+    "more",
+    "mv",
+    "rm",
+    "rmdir",
+    "stat",
+    "tail",
+    "touch",
+    "wc",
+}
+PATTERN_THEN_PATH_COMMANDS = {"grep", "egrep", "fgrep", "rg", "sed", "awk"}
+SCRIPT_COMMANDS = {"bash", "sh", "zsh", "python", "python3", "node", "ruby", "perl"}
+ENV_OPTIONS_WITH_ARGUMENT = {
+    "-u",
+    "--unset",
+    "-C",
+    "--chdir",
+    "-S",
+    "--split-string",
+    "-a",
+    "--argv0",
+}
+ENV_LONG_OPTIONS_WITH_ARGUMENT = {
+    "--unset",
+    "--chdir",
+    "--split-string",
+    "--argv0",
+}
+ENV_LONG_OPTIONS_WITH_OPTIONAL_ARGUMENT = {
+    "--ignore-signal",
+    "--default-signal",
+    "--block-signal",
+}
+ENV_SHORT_OPTIONS_WITH_ATTACHED_ARGUMENT = ("-u", "-C", "-S", "-a")
+ENV_FLAG_OPTIONS = {
+    "-i",
+    "--ignore-environment",
+    "-0",
+    "--null",
+    "-v",
+    "--debug",
+    "--ignore-signal",
+    "--default-signal",
+    "--block-signal",
+    "--list-signal-handling",
+}
+NETWORK_LITERAL_COMMANDS = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "head", "tail", "wc"}
+INLINE_SCRIPT_PERMISSION = "inline_script"
+ENV_PREFIX = "CODING_TOOLS_MCP"
 
 LANDLOCK_CREATE_RULESET_VERSION = 1
 LANDLOCK_RULE_PATH_BENEATH = 1
@@ -135,6 +210,33 @@ def is_allowed_origin(origin: str) -> bool:
     return parsed.hostname in {"localhost", "127.0.0.1", "::1"}
 
 
+@dataclass(frozen=True)
+class TextTruncation:
+    content: str
+    truncated: bool
+    truncated_by: str | None
+    total_lines: int
+    total_bytes: int
+    output_lines: int
+    output_bytes: int
+    last_line_partial: bool
+    first_line_exceeds_limit: bool
+    max_lines: int
+    max_bytes: int
+
+    def metadata(self, *, prefix: str = "") -> dict[str, Any]:
+        key = f"{prefix}_" if prefix else ""
+        return {
+            f"{key}truncated_by": self.truncated_by,
+            f"{key}total_lines": self.total_lines,
+            f"{key}total_bytes": self.total_bytes,
+            f"{key}output_lines": self.output_lines,
+            f"{key}output_bytes": self.output_bytes,
+            f"{key}last_line_partial": self.last_line_partial,
+            f"{key}first_line_exceeds_limit": self.first_line_exceeds_limit,
+        }
+
+
 def truncate_bytes(data: bytes, limit: int) -> tuple[str, bool]:
     if limit <= 0:
         limit = 1
@@ -149,6 +251,169 @@ def truncate_bytes(data: bytes, limit: int) -> tuple[str, bool]:
         else:
             data = data[:limit]
     return data.decode("utf-8", errors="replace"), truncated
+
+
+def truncate_text_head(text: str, *, max_lines: int = DEFAULT_MAX_LINES, max_bytes: int = 50 * 1024) -> TextTruncation:
+    if max_lines <= 0:
+        max_lines = 1
+    if max_bytes <= 0:
+        max_bytes = 1
+    total_bytes = len(text.encode("utf-8"))
+    lines = text.split("\n")
+    total_lines = len(lines)
+    if total_lines <= max_lines and total_bytes <= max_bytes:
+        return TextTruncation(text, False, None, total_lines, total_bytes, total_lines, total_bytes, False, False, max_lines, max_bytes)
+
+    first_line_bytes = len(lines[0].encode("utf-8")) if lines else 0
+    if first_line_bytes > max_bytes:
+        prefix = truncate_string_to_bytes_from_start(lines[0], max_bytes)
+        return TextTruncation(
+            prefix,
+            True,
+            "bytes",
+            total_lines,
+            total_bytes,
+            1 if prefix else 0,
+            len(prefix.encode("utf-8")),
+            False,
+            True,
+            max_lines,
+            max_bytes,
+        )
+
+    output: list[str] = []
+    output_bytes = 0
+    truncated_by = "lines"
+    for index, line in enumerate(lines):
+        if len(output) >= max_lines:
+            truncated_by = "lines"
+            break
+        line_bytes = len(line.encode("utf-8")) + (1 if index > 0 else 0)
+        if output_bytes + line_bytes > max_bytes:
+            truncated_by = "bytes"
+            break
+        output.append(line)
+        output_bytes += line_bytes
+    content = "\n".join(output)
+    return TextTruncation(
+        content,
+        True,
+        truncated_by,
+        total_lines,
+        total_bytes,
+        len(output),
+        len(content.encode("utf-8")),
+        False,
+        False,
+        max_lines,
+        max_bytes,
+    )
+
+
+def truncate_text_tail(text: str, *, max_lines: int = DEFAULT_MAX_LINES, max_bytes: int = 50 * 1024) -> TextTruncation:
+    if max_lines <= 0:
+        max_lines = 1
+    if max_bytes <= 0:
+        max_bytes = 1
+    total_bytes = len(text.encode("utf-8"))
+    lines = text.split("\n")
+    total_lines = len(lines)
+    if total_lines <= max_lines and total_bytes <= max_bytes:
+        return TextTruncation(text, False, None, total_lines, total_bytes, total_lines, total_bytes, False, False, max_lines, max_bytes)
+
+    candidate_lines = lines[:-1] if lines and lines[-1] == "" else lines
+    output: list[str] = []
+    output_bytes = 0
+    truncated_by = "lines"
+    last_line_partial = False
+    for reverse_index, line in enumerate(reversed(candidate_lines)):
+        if len(output) >= max_lines:
+            truncated_by = "lines"
+            break
+        line_bytes = len(line.encode("utf-8")) + (1 if reverse_index > 0 else 0)
+        if output_bytes + line_bytes > max_bytes:
+            truncated_by = "bytes"
+            if not output:
+                partial = truncate_string_to_bytes_from_end(line, max_bytes)
+                output.insert(0, partial)
+                last_line_partial = True
+            break
+        output.insert(0, line)
+        output_bytes += line_bytes
+    content = "\n".join(output)
+    return TextTruncation(
+        content,
+        True,
+        truncated_by,
+        total_lines,
+        total_bytes,
+        len(output),
+        len(content.encode("utf-8")),
+        last_line_partial,
+        False,
+        max_lines,
+        max_bytes,
+    )
+
+
+def truncate_string_to_bytes_from_start(text: str, max_bytes: int) -> str:
+    data = text.encode("utf-8")
+    if len(data) <= max_bytes:
+        return text
+    end = max(0, min(max_bytes, len(data)))
+    while end > 0 and end < len(data) and (data[end] & 0xC0) == 0x80:
+        end -= 1
+    return data[:end].decode("utf-8", errors="replace")
+
+
+def truncate_string_to_bytes_from_end(text: str, max_bytes: int) -> str:
+    data = text.encode("utf-8")
+    if len(data) <= max_bytes:
+        return text
+    start = len(data) - max_bytes
+    while start < len(data) and (data[start] & 0xC0) == 0x80:
+        start += 1
+    return data[start:].decode("utf-8", errors="replace")
+
+
+def truncate_line_chars(line: str, max_chars: int = GREP_MAX_LINE_CHARS) -> tuple[str, bool]:
+    if len(line) <= max_chars:
+        return line, False
+    suffix = " ... [truncated]"
+    keep = max(0, max_chars - len(suffix))
+    return line[:keep] + suffix, True
+
+
+def truncate_output_bytes_tail(data: bytes, limit: int) -> TextTruncation:
+    text = data.decode("utf-8", errors="replace")
+    return truncate_text_tail(text, max_lines=DEFAULT_MAX_LINES, max_bytes=limit)
+
+
+def strip_bom(text: str) -> tuple[str, str]:
+    return ("\ufeff", text[1:]) if text.startswith("\ufeff") else ("", text)
+
+
+def detect_line_ending(text: str) -> str:
+    crlf = text.find("\r\n")
+    lf = text.find("\n")
+    if lf < 0:
+        return "\n"
+    if crlf < 0:
+        return "\n"
+    return "\r\n" if crlf <= lf else "\n"
+
+
+def normalize_to_lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def restore_line_endings(text: str, ending: str) -> str:
+    return text.replace("\n", "\r\n") if ending == "\r\n" else text
+
+
+def read_text_preserve_newlines(path: Path) -> str:
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        return handle.read()
 
 
 def normalize_rel_display(path: Path, root: Path) -> str:
@@ -169,6 +434,25 @@ def is_relative_to(path: Path, parent: Path) -> bool:
 
 
 def terminate_process_group(process: subprocess.Popen[bytes], signum: signal.Signals) -> None:
+    if not hasattr(os, "killpg"):
+        if os.name == "nt" and signum != signal.SIGKILL:
+            event = getattr(signal, "CTRL_BREAK_EVENT", None)
+            if event is not None:
+                try:
+                    process.send_signal(event)
+                    process.wait(timeout=1)
+                    return
+                except Exception:
+                    pass
+        try:
+            if signum == signal.SIGKILL:
+                process.kill()
+            else:
+                process.terminate()
+            process.wait(timeout=1)
+        except Exception:
+            process.kill()
+        return
     try:
         os.killpg(process.pid, signum)
     except ProcessLookupError:
@@ -182,6 +466,28 @@ def terminate_process_group(process: subprocess.Popen[bytes], signum: signal.Sig
             os.killpg(process.pid, signal.SIGKILL)
         except Exception:
             process.kill()
+
+
+def landlock_unavailable_warning(exc: ToolFailure) -> str:
+    reason = ""
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict) and details.get("reason"):
+        reason = f" ({details['reason']})"
+    return (
+        "Linux Landlock filesystem confinement is unavailable on this host"
+        f"{reason}; exec_command ran with policy checks only. "
+        "Use an external sandbox before running untrusted commands."
+    )
+
+
+def process_group_popen_kwargs() -> dict[str, Any]:
+    if hasattr(os, "setsid"):
+        return {"start_new_session": True}
+    if os.name == "nt":
+        creation_flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if creation_flag:
+            return {"creationflags": creation_flag}
+    return {}
 
 
 @dataclass
@@ -319,6 +625,7 @@ class ExecSession:
     session_id: str
     process: subprocess.Popen[bytes]
     timeout_at: float | None = None
+    warnings: list[str] = field(default_factory=list)
     stdout: bytearray = field(default_factory=bytearray)
     stderr: bytearray = field(default_factory=bytearray)
     stdout_start_offset: int = 0
@@ -373,13 +680,17 @@ class ExecSession:
             stderr_bytes = bytes(self.stderr[stderr_start:])
             self.stdout_cursor = self.stdout_total_bytes
             self.stderr_cursor = self.stderr_total_bytes
-        stdout, stdout_truncated = truncate_bytes(stdout_bytes, max_output_bytes)
-        stderr, stderr_truncated = truncate_bytes(stderr_bytes, max_output_bytes)
+        stdout_truncation = truncate_output_bytes_tail(stdout_bytes, max_output_bytes)
+        stderr_truncation = truncate_output_bytes_tail(stderr_bytes, max_output_bytes)
+        stdout = stdout_truncation.content
+        stderr = stderr_truncation.content
+        stdout_truncated = stdout_truncation.truncated
+        stderr_truncated = stderr_truncation.truncated
         if self.timed_out:
             status = "timeout"
         else:
             status = "running" if self.process.poll() is None else "exited"
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "status": status,
             "exit_code": self.exit_code,
@@ -389,6 +700,12 @@ class ExecSession:
             "stderr": stderr,
             "stdout_truncated": stdout_truncated,
             "stderr_truncated": stderr_truncated,
+            "stdout_truncated_by": stdout_truncation.truncated_by,
+            "stderr_truncated_by": stderr_truncation.truncated_by,
+            "stdout_output_lines": stdout_truncation.output_lines,
+            "stderr_output_lines": stderr_truncation.output_lines,
+            "stdout_output_bytes": stdout_truncation.output_bytes,
+            "stderr_output_bytes": stderr_truncation.output_bytes,
             "stdout_dropped_bytes": self.stdout_dropped_bytes,
             "stderr_dropped_bytes": self.stderr_dropped_bytes,
             "stdout_omitted_bytes": stdout_omitted,
@@ -396,6 +713,18 @@ class ExecSession:
             "truncated": stdout_truncated or stderr_truncated or stdout_omitted > 0 or stderr_omitted > 0,
             "ok": True,
         }
+        warnings: list[str] = list(self.warnings)
+        if stdout_truncated:
+            warnings.append(f"stdout truncated from tail by {stdout_truncation.truncated_by}")
+        if stderr_truncated:
+            warnings.append(f"stderr truncated from tail by {stderr_truncation.truncated_by}")
+        if stdout_omitted > 0:
+            warnings.append("stdout cursor skipped dropped bytes")
+        if stderr_omitted > 0:
+            warnings.append("stderr cursor skipped dropped bytes")
+        if warnings:
+            payload["warnings"] = warnings
+        return payload
 
     def refresh_status(self) -> None:
         if (
@@ -426,14 +755,22 @@ class ExecSession:
 
 
 class Runtime:
-    def __init__(self, workspace: Path, *, enable_view_image: bool = True) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        enable_view_image: bool = True,
+        dangerously_skip_all_permissions: bool = False,
+    ) -> None:
         self.workspace = Workspace(workspace)
         self.enable_view_image = enable_view_image
+        self.dangerously_skip_all_permissions = dangerously_skip_all_permissions
         self.sessions: dict[str, ExecSession] = {}
         self.sessions_lock = threading.Lock()
         self.http_session_id = secrets.token_urlsafe(24)
         self.patch_baselines: dict[str, str | None] = {}
         self.initialized = False
+        self.logging_level = "warning"
 
     def initialize(self) -> dict[str, Any]:
         return {
@@ -441,10 +778,10 @@ class Runtime:
             "capabilities": {"tools": {"listChanged": False}, "logging": {}},
             "serverInfo": {
                 "name": SERVER_NAME,
-                "title": "Codex Tool Runtime MCP",
+                "title": "Coding Tools MCP",
                 "version": __version__,
             },
-            "instructions": "Use these tools only for local coding runtime operations inside the configured workspace.",
+            "instructions": "Use these tools only for local coding operations inside the configured workspace.",
         }
 
     def list_tools(self) -> dict[str, Any]:
@@ -464,6 +801,17 @@ class Runtime:
         if self.enable_view_image:
             names.append("view_image")
         return {"tools": [tool_definition(name) for name in names]}
+
+    def set_logging_level(self, params: dict[str, Any]) -> dict[str, Any]:
+        level = params.get("level")
+        if not isinstance(level, str) or level not in LOGGING_LEVELS:
+            raise JsonRpcError(
+                -32602,
+                "logging/setLevel requires a valid logging level",
+                {"supported": list(LOGGING_LEVELS), "received": level},
+            )
+        self.logging_level = level
+        return {}
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         started_at = time.time()
@@ -539,7 +887,7 @@ class Runtime:
             return tool_result(payload, is_error=True)
 
     def emit_tool_trace(self, name: str, args: dict[str, Any], payload: dict[str, Any], started_at: float) -> None:
-        if os.environ.get("CODEX_TOOL_RUNTIME_TRACE") != "1":
+        if os.environ.get(f"{ENV_PREFIX}_TRACE") != "1":
             return
         error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
         event = {
@@ -575,6 +923,7 @@ class Runtime:
             raise ToolFailure("UNSUPPORTED_ENCODING", "File is not valid utf-8.", category="validation") from exc
         lines = text.splitlines(keepends=True)
         total_lines = len(lines)
+        total_bytes = len(data)
         if start_line < 1:
             raise ToolFailure("INVALID_ARGUMENT", "start_line must be >= 1.", category="validation")
         end = int(end_line) if end_line is not None else total_lines
@@ -582,11 +931,18 @@ class Runtime:
             selected = ""
         else:
             selected = "".join(lines[start_line - 1 : end])
-        encoded = selected.encode("utf-8")
-        truncated = len(encoded) > max_bytes
-        if truncated:
-            selected = encoded[:max_bytes].decode("utf-8", errors="replace")
+        truncation = truncate_text_head(selected, max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
+        selected = truncation.content
+        truncated = truncation.truncated
         actual_end = min(end, total_lines)
+        if truncated and truncation.output_lines > 0:
+            actual_end = min(total_lines, start_line + truncation.output_lines - 1)
+        next_start_line = actual_end + 1 if truncated and actual_end < total_lines else None
+        warnings = []
+        if truncated:
+            warnings.append("content truncated")
+        if truncation.first_line_exceeds_limit:
+            warnings.append("first selected line exceeds max_bytes")
         return {
             "path": resolved.display,
             "content": selected,
@@ -594,9 +950,14 @@ class Runtime:
             "start_line": start_line,
             "end_line": actual_end,
             "total_lines": total_lines,
+            "total_bytes": total_bytes,
             "bytes_read": len(selected.encode("utf-8")),
             "truncated": truncated,
-            "warnings": ["content truncated"] if truncated else [],
+            "truncated_by": truncation.truncated_by,
+            "output_lines": truncation.output_lines,
+            "output_bytes": truncation.output_bytes,
+            "next_start_line": next_start_line,
+            "warnings": warnings,
         }
 
     def list_dir(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -655,6 +1016,17 @@ class Runtime:
         include_hidden = bool(args.get("include_hidden", False))
         include_ignored = bool(args.get("include_ignored", False))
         max_results = int(args.get("max_results", 5000))
+        fast_result = self._list_files_with_fd(
+            resolved,
+            patterns,
+            exclude_patterns,
+            include_hidden=include_hidden,
+            include_ignored=include_ignored,
+            max_results=max_results,
+            sort_key=str(args.get("sort", "path")),
+        )
+        if fast_result is not None:
+            return fast_result
         files: list[dict[str, Any]] = []
         truncated = False
         for path in walk_files(resolved.path):
@@ -687,6 +1059,105 @@ class Runtime:
             "warnings": ["result limit reached"] if truncated else [],
         }
 
+    def _list_files_with_fd(
+        self,
+        resolved: ResolvedPath,
+        patterns: list[str],
+        exclude_patterns: list[str],
+        *,
+        include_hidden: bool,
+        include_ignored: bool,
+        max_results: int,
+        sort_key: str,
+    ) -> dict[str, Any] | None:
+        fd = shutil.which("fd") or shutil.which("fdfind")
+        if not fd or not resolved.path.is_dir():
+            return None
+        args_base = [
+            fd,
+            "--glob",
+            "--color=never",
+            "--type",
+            "f",
+            "--type",
+            "l",
+            "--max-results",
+            str(max_results),
+            "--no-require-git",
+        ]
+        if include_hidden:
+            args_base.append("--hidden")
+        if include_ignored:
+            args_base.append("--no-ignore")
+        else:
+            for name in sorted(DEFAULT_EXCLUDED_NAMES):
+                args_base.extend(["--exclude", name])
+        for pattern in exclude_patterns:
+            args_base.extend(["--exclude", pattern])
+
+        paths: dict[str, Path] = {}
+        for pattern in patterns:
+            effective = pattern
+            args = list(args_base)
+            if "/" in pattern:
+                args.append("--full-path")
+                if not pattern.startswith("/") and not pattern.startswith("**/") and pattern != "**":
+                    effective = f"**/{pattern}"
+            args.extend(["--", effective, "."])
+            try:
+                completed = subprocess.run(
+                    args,
+                    cwd=str(resolved.path),
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10,
+                )
+            except Exception:
+                return None
+            if completed.returncode not in {0, 1}:
+                return None
+            for raw in completed.stdout.splitlines():
+                rel_to_search = raw.strip().removeprefix("./")
+                if not rel_to_search:
+                    continue
+                path = resolved.path / rel_to_search
+                if path.is_symlink() and not self.workspace.is_safe_existing_path(path):
+                    continue
+                if self.workspace.is_ignored_path(path, include_hidden=include_hidden, include_ignored=include_ignored):
+                    continue
+                rel = normalize_rel_display(path, self.workspace.root)
+                if any(fnmatch.fnmatch(rel, pat) or PurePosixPath(rel).match(pat) for pat in exclude_patterns):
+                    continue
+                paths[rel] = path
+                if len(paths) >= max_results:
+                    break
+            if len(paths) >= max_results:
+                break
+        files: list[dict[str, Any]] = []
+        for rel, path in paths.items():
+            try:
+                stat = path.lstat()
+            except OSError:
+                continue
+            files.append(
+                {
+                    "path": rel,
+                    "type": "symlink" if path.is_symlink() else "file",
+                    "size_bytes": stat.st_size,
+                    "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat().replace("+00:00", "Z"),
+                }
+            )
+        files.sort(key=lambda item: item["modified"] if sort_key == "modified" else item["path"])
+        truncated = len(paths) >= max_results
+        return {
+            "path": resolved.display,
+            "files": files,
+            "truncated": truncated,
+            "engine": "fd",
+            "warnings": ["result limit reached"] if truncated else [],
+        }
+
     def search_text(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query", ""))
         if not query:
@@ -701,6 +1172,19 @@ class Runtime:
         context_lines = int(args.get("context_lines", 0))
         max_results = int(args.get("max_results", 1000))
         max_preview_bytes = int(args.get("max_preview_bytes", 512))
+        fast_result = self._search_text_with_rg(
+            resolved,
+            query,
+            regex=regex,
+            case_sensitive=case_sensitive,
+            include_globs=include_globs,
+            exclude_globs=exclude_globs,
+            context_lines=context_lines,
+            max_results=max_results,
+            max_preview_bytes=max_preview_bytes,
+        )
+        if fast_result is not None:
+            return fast_result
         matches: list[dict[str, Any]] = []
         total = 0
         flags = 0 if case_sensitive else re.IGNORECASE
@@ -738,25 +1222,128 @@ class Runtime:
                 if len(matches) >= max_results:
                     continue
                 column = found.start() + 1 if hasattr(found, "start") else 1
-                preview_bytes = line.encode("utf-8")
-                preview, _ = truncate_bytes(preview_bytes, max_preview_bytes)
+                preview, line_truncated = truncate_line_chars(line)
+                preview_truncation = truncate_text_head(preview, max_lines=1, max_bytes=max_preview_bytes)
+                preview = preview_truncation.content
                 before = lines[max(0, index - context_lines) : index]
                 after = lines[index + 1 : index + 1 + context_lines]
-                matches.append(
-                    {
-                        "path": rel,
-                        "line": index + 1,
-                        "column": column,
-                        "preview": preview,
-                        "before": before,
-                        "after": after,
-                    }
-                )
+                item = {
+                    "path": rel,
+                    "line": index + 1,
+                    "column": column,
+                    "preview": preview,
+                    "before": before,
+                    "after": after,
+                }
+                if line_truncated or preview_truncation.truncated:
+                    item["preview_truncated"] = True
+                    item["preview_truncated_by"] = "chars" if line_truncated else preview_truncation.truncated_by
+                matches.append(item)
         return {
             "query": query,
             "matches": matches,
             "total_matches": total,
             "truncated": total > len(matches),
+            "warnings": ["result limit reached"] if total > len(matches) else [],
+        }
+
+    def _search_text_with_rg(
+        self,
+        resolved: ResolvedPath,
+        query: str,
+        *,
+        regex: bool,
+        case_sensitive: bool,
+        include_globs: list[str],
+        exclude_globs: list[str],
+        context_lines: int,
+        max_results: int,
+        max_preview_bytes: int,
+    ) -> dict[str, Any] | None:
+        rg = shutil.which("rg")
+        if not rg:
+            return None
+        args = [rg, "--json", "--line-number", "--color=never"]
+        if not case_sensitive:
+            args.append("--ignore-case")
+        if not regex:
+            args.append("--fixed-strings")
+        for name in sorted(DEFAULT_EXCLUDED_NAMES):
+            args.extend(["--glob", f"!{name}/**"])
+        for pattern in include_globs:
+            args.extend(["--glob", pattern])
+        for pattern in exclude_globs:
+            args.extend(["--glob", f"!{pattern}"])
+        search_path = resolved.display if resolved.display != "." else "."
+        args.extend(["--", query, search_path])
+        try:
+            completed = subprocess.run(
+                args,
+                cwd=str(self.workspace.root),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+        except Exception:
+            return None
+        if completed.returncode not in {0, 1}:
+            return None
+        matches: list[dict[str, Any]] = []
+        total = 0
+        file_cache: dict[str, list[str]] = {}
+        for raw in completed.stdout.splitlines():
+            try:
+                event = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") != "match":
+                continue
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            path_text = data.get("path", {}).get("text") if isinstance(data.get("path"), dict) else None
+            line_number = data.get("line_number")
+            line_text = data.get("lines", {}).get("text") if isinstance(data.get("lines"), dict) else ""
+            if not isinstance(path_text, str) or not isinstance(line_number, int):
+                continue
+            total += 1
+            if len(matches) >= max_results:
+                continue
+            rel = normalize_rel_display((self.workspace.root / path_text).resolve(), self.workspace.root)
+            submatches = data.get("submatches") if isinstance(data.get("submatches"), list) else []
+            first_submatch = submatches[0] if submatches and isinstance(submatches[0], dict) else {}
+            column = int(first_submatch.get("start", 0)) + 1
+            sanitized = str(line_text).replace("\r\n", "\n").replace("\r", "").rstrip("\n")
+            preview, line_truncated = truncate_line_chars(sanitized)
+            preview_truncation = truncate_text_head(preview, max_lines=1, max_bytes=max_preview_bytes)
+            preview = preview_truncation.content
+            lines = file_cache.get(rel)
+            if lines is None:
+                try:
+                    lines = (self.workspace.root / rel).read_text(encoding="utf-8").splitlines()
+                except OSError:
+                    lines = []
+                file_cache[rel] = lines
+            index = line_number - 1
+            before = lines[max(0, index - context_lines) : index] if lines else []
+            after = lines[index + 1 : index + 1 + context_lines] if lines else []
+            item = {
+                "path": rel,
+                "line": line_number,
+                "column": column,
+                "preview": preview,
+                "before": before,
+                "after": after,
+            }
+            if line_truncated or preview_truncation.truncated:
+                item["preview_truncated"] = True
+                item["preview_truncated_by"] = "chars" if line_truncated else preview_truncation.truncated_by
+            matches.append(item)
+        return {
+            "query": query,
+            "matches": matches,
+            "total_matches": total,
+            "truncated": total > len(matches),
+            "engine": "rg",
             "warnings": ["result limit reached"] if total > len(matches) else [],
         }
 
@@ -795,8 +1382,8 @@ class Runtime:
                 current = staged.get(source.display)
                 if current is None and source.display in staged:
                     raise ToolFailure("PATCH_FAILED", "Cannot update a deleted file.", category="validation")
-                content = current if isinstance(current, str) else source.path.read_text(encoding="utf-8")
-                updated = apply_update_hunks(content, op.hunks)
+                content = current if isinstance(current, str) else read_text_preserve_newlines(source.path)
+                updated = apply_update_hunks(content, op.hunks, op.path)
                 if op.move_to:
                     dest = self.workspace.resolve_for_write(op.move_to)
                     if dest.existed and dest.display != source.display:
@@ -845,7 +1432,8 @@ class Runtime:
                         path.unlink()
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(content, encoding="utf-8")
+                    with path.open("w", encoding="utf-8", newline="") as handle:
+                        handle.write(content)
         except Exception:
             for path, data in backups.items():
                 try:
@@ -875,25 +1463,42 @@ class Runtime:
         env = self._command_env(args.get("env", {}))
         start = time.time()
         deadline = start + (timeout_ms / 1000.0)
-        landlock_fd = open_landlock_ruleset(self.workspace.root, guard_allow_roots())
+        landlock_fd: int | None = None
+        landlock_warning: str | None = None
+        popen_cmd: Any = cmd
+        popen_shell = True
+        popen_extra = process_group_popen_kwargs()
+        try:
+            landlock_fd = open_landlock_ruleset(self.workspace.root, guard_allow_roots())
+            popen_cmd = landlock_exec_argv(landlock_fd, cmd)
+            popen_shell = False
+            popen_extra["pass_fds"] = (landlock_fd,)
+        except ToolFailure as exc:
+            if exc.code != "SANDBOX_UNAVAILABLE":
+                raise
+            landlock_warning = landlock_unavailable_warning(exc)
         try:
             process = subprocess.Popen(
-                cmd,
+                popen_cmd,
                 cwd=str(workdir.path),
-                shell=True,
+                shell=popen_shell,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
-                start_new_session=True,
-                preexec_fn=lambda: restrict_self_with_landlock(landlock_fd),
+                **popen_extra,
             )
         finally:
-            try:
-                os.close(landlock_fd)
-            except OSError:
-                pass
-        session = self._make_session(process, timeout_at=deadline)
+            if landlock_fd is not None:
+                try:
+                    os.close(landlock_fd)
+                except OSError:
+                    pass
+        session = self._make_session(
+            process,
+            timeout_at=deadline,
+            warnings=[landlock_warning] if landlock_warning else None,
+        )
         start_reader_threads(session)
         start_session_watchdog(session)
         if process.stdin is not None:
@@ -956,6 +1561,9 @@ class Runtime:
             time.sleep(0.02)
 
     def _check_command_policy(self, cmd: str, args: dict[str, Any]) -> None:
+        self._check_command_paths(cmd)
+        if self.dangerously_skip_all_permissions:
+            return
         env = args.get("env", {})
         if isinstance(env, dict) and any(
             SENSITIVE_ENV_RE.search(str(key))
@@ -969,7 +1577,14 @@ class Runtime:
                 category="permission",
                 details={"permission": "sensitive_env", "env_keys": sorted(str(key) for key in env)},
             )
-        self._check_command_paths(cmd)
+        inline_script = inline_script_command(cmd)
+        if inline_script is not None:
+            raise ToolFailure(
+                "PERMISSION_REQUIRED",
+                "Inline interpreter or shell code requires explicit permission because network and filesystem effects cannot be verified statically.",
+                category="permission",
+                details={"permission": INLINE_SCRIPT_PERMISSION, **inline_script},
+            )
         compact = " ".join(cmd.split()).lower()
         if SHELL_EXPANSION_RE.search(cmd):
             raise ToolFailure(
@@ -992,7 +1607,7 @@ class Runtime:
                 category="permission",
                 details={"permission": "destructive_command", "command": compact},
             )
-        if NETWORK_RE.search(cmd):
+        if NETWORK_RE.search(cmd) and not is_literal_network_reference_command(cmd):
             raise ToolFailure(
                 "PERMISSION_REQUIRED",
                 "Network access is denied by default.",
@@ -1005,48 +1620,62 @@ class Runtime:
             tokens = shlex_split(cmd)
         except ValueError:
             tokens = cmd.split()
-        executable = strip_redirection_prefix(tokens[0]) if tokens else ""
-        self._reject_setuid_executable(executable)
-        for index, token in enumerate(tokens):
-            if not token or token.startswith("-"):
-                continue
-            if index == 0 and token.startswith("/") and os.access(strip_redirection_prefix(token), os.X_OK):
-                continue
-            for candidate in command_path_candidates(token):
-                if candidate.startswith("/") or candidate.startswith("~") or "../" in candidate or candidate == "..":
-                    raise ToolFailure(
-                        "PERMISSION_REQUIRED",
-                        "Command path escapes the workspace and is blocked.",
-                        category="permission",
-                        details={"permission": "filesystem_escape", "path": candidate},
-                    )
+        for executable in command_executables(tokens):
+            self._reject_setuid_executable(executable)
+        for candidate in explicit_command_path_candidates(tokens):
+            self._check_command_path_candidate(candidate)
+
+    def _check_command_path_candidate(self, candidate: str) -> None:
+        candidate = candidate.strip()
+        if not candidate or candidate in {"-", "--"}:
+            return
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", candidate):
+            return
+        normalized = candidate.replace("\\", "/")
+        if (
+            normalized.startswith("/")
+            or normalized.startswith("~")
+            or re.match(r"^[A-Za-z]:/", normalized)
+            or any(part == ".." for part in PurePosixPath(normalized).parts)
+        ):
+            raise ToolFailure(
+                "PERMISSION_REQUIRED",
+                "Command path escapes the workspace and is blocked.",
+                category="permission",
+                details={"permission": "filesystem_escape", "path": candidate},
+            )
+        try:
+            self.workspace.resolve_existing(normalized)
+        except OSError as exc:
+            raise ToolFailure(
+                "INVALID_ARGUMENT",
+                "Command path could not be inspected safely.",
+                category="validation",
+                details={"path": candidate[:200], "errno": exc.errno, "reason": exc.strerror},
+            ) from exc
+        except ToolFailure as exc:
+            if exc.code == "NOT_FOUND":
                 try:
-                    self.workspace.resolve_existing(candidate)
-                except OSError as exc:
-                    raise ToolFailure(
-                        "INVALID_ARGUMENT",
-                        "Command path could not be inspected safely.",
-                        category="validation",
-                        details={"path": candidate[:200], "errno": exc.errno, "reason": exc.strerror},
-                    ) from exc
-                except ToolFailure as exc:
-                    if exc.code in {"PATH_OUTSIDE_WORKSPACE", "ABSOLUTE_PATH_DENIED", "SYMLINK_ESCAPE"}:
+                    self.workspace.resolve_for_write(normalized)
+                except ToolFailure as write_exc:
+                    if write_exc.code == "NOT_FOUND":
+                        return
+                    if write_exc.code in {"PATH_OUTSIDE_WORKSPACE", "ABSOLUTE_PATH_DENIED", "SYMLINK_ESCAPE"}:
                         raise ToolFailure(
                             "PERMISSION_REQUIRED",
                             "Command path escapes the workspace and is blocked.",
                             category="permission",
                             details={"permission": "filesystem_escape", "path": candidate},
-                        ) from exc
-        for match in ABSOLUTE_PATH_RE.finditer(cmd):
-            candidate = match.group(0).rstrip("')\"]},.;")
-            if not candidate or candidate == executable:
-                continue
-            raise ToolFailure(
-                "PERMISSION_REQUIRED",
-                "Absolute command paths are blocked unless they are the command executable.",
-                category="permission",
-                details={"permission": "filesystem_escape", "path": candidate},
-            )
+                        ) from write_exc
+                    raise
+                return
+            if exc.code in {"PATH_OUTSIDE_WORKSPACE", "ABSOLUTE_PATH_DENIED", "SYMLINK_ESCAPE"}:
+                raise ToolFailure(
+                    "PERMISSION_REQUIRED",
+                    "Command path escapes the workspace and is blocked.",
+                    category="permission",
+                    details={"permission": "filesystem_escape", "path": candidate},
+                ) from exc
 
     def _reject_setuid_executable(self, executable: str) -> None:
         if not executable:
@@ -1078,7 +1707,7 @@ class Runtime:
             for key, value in extra.items():
                 key_text = str(key)
                 value_text = str(value)
-                if (
+                if not self.dangerously_skip_all_permissions and (
                     SENSITIVE_ENV_RE.search(key_text)
                     or key_text.upper() in RISKY_ENV_NAMES
                     or SENSITIVE_VALUE_RE.search(value_text)
@@ -1087,8 +1716,19 @@ class Runtime:
                 env[key_text] = value_text
         return env
 
-    def _make_session(self, process: subprocess.Popen[bytes], *, timeout_at: float | None = None) -> ExecSession:
-        return ExecSession(session_id=secrets.token_urlsafe(18), process=process, timeout_at=timeout_at)
+    def _make_session(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        timeout_at: float | None = None,
+        warnings: list[str] | None = None,
+    ) -> ExecSession:
+        return ExecSession(
+            session_id=secrets.token_urlsafe(18),
+            process=process,
+            timeout_at=timeout_at,
+            warnings=warnings or [],
+        )
 
     def write_stdin(self, args: dict[str, Any]) -> dict[str, Any]:
         session_id = str(args.get("session_id", ""))
@@ -1108,11 +1748,18 @@ class Runtime:
             except (BrokenPipeError, ValueError) as exc:
                 raise ToolFailure("SESSION_CLOSED", "Session stdin is closed.", category="runtime") from exc
         wait_until = time.time() + (int(args.get("yield_time_ms", 1000)) / 1000.0)
+        first_output_at: float | None = None
         while time.time() < wait_until and session.process.poll() is None:
             time.sleep(0.02)
             with session.lock:
-                if len(session.stdout) > session.stdout_cursor or len(session.stderr) > session.stderr_cursor:
+                has_new_output = len(session.stdout) > session.stdout_cursor or len(session.stderr) > session.stderr_cursor
+                if has_new_output and not chars:
                     break
+                if has_new_output and chars:
+                    if first_output_at is None:
+                        first_output_at = time.time()
+                    if time.time() - first_output_at >= 0.05:
+                        break
         return session.snapshot_since_cursor(int(args.get("max_output_bytes", 65536)))
 
     def kill_session(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1237,11 +1884,16 @@ class Runtime:
             if combined and chunk and not combined.endswith(b"\n"):
                 combined += b"\n"
             combined += chunk
-        diff_text, truncated = truncate_bytes(combined, max_bytes)
+        diff_truncation = truncate_text_head(combined.decode("utf-8", errors="replace"), max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
+        diff_text = diff_truncation.content
+        truncated = diff_truncation.truncated
         return {
             "diff": diff_text,
             "files": parse_diff_files(diff_text),
             "truncated": truncated,
+            "truncated_by": diff_truncation.truncated_by,
+            "output_lines": diff_truncation.output_lines,
+            "output_bytes": diff_truncation.output_bytes,
             "warnings": ["diff truncated"] if truncated else [],
         }
 
@@ -1265,7 +1917,7 @@ class Runtime:
             if selected and rel not in selected:
                 continue
             current_path = self.workspace.resolve_for_write(rel).path
-            after = current_path.read_text(encoding="utf-8") if current_path.exists() and not current_path.is_dir() else None
+            after = read_text_preserve_newlines(current_path) if current_path.exists() and not current_path.is_dir() else None
             if before == after:
                 continue
             before_lines = [] if before is None else before.splitlines(keepends=True)
@@ -1284,15 +1936,35 @@ class Runtime:
         diff = "\n".join(chunks)
         if diff and not diff.endswith("\n"):
             diff += "\n"
-        diff_text, truncated = truncate_bytes(diff.encode("utf-8"), max_bytes)
+        diff_truncation = truncate_text_head(diff, max_lines=DEFAULT_MAX_LINES, max_bytes=max_bytes)
+        diff_text = diff_truncation.content
+        truncated = diff_truncation.truncated
         return {
             "diff": diff_text,
             "files": files,
             "truncated": truncated,
+            "truncated_by": diff_truncation.truncated_by,
+            "output_lines": diff_truncation.output_lines,
+            "output_bytes": diff_truncation.output_bytes,
             "warnings": ["non-git diff fallback"] + (["diff truncated"] if truncated else []),
         }
 
     def request_permissions(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.dangerously_skip_all_permissions:
+            return {
+                "ok": True,
+                "status": "granted",
+                "grant_id": "dangerously-skip-all-permissions",
+                "expires_at": None,
+                "constraints": {
+                    "mode": "dangerously_skip_all_permissions",
+                    "workspace": str(self.workspace.root),
+                    "requested": args,
+                },
+                "warnings": [
+                    "dangerously-skip-all-permissions is enabled; permission-gated operations are auto-granted"
+                ],
+            }
         return {
             "ok": False,
             "status": "unsupported",
@@ -1310,22 +1982,43 @@ class Runtime:
     def view_image(self, args: dict[str, Any]) -> dict[str, Any]:
         resolved = self.workspace.resolve_existing(str(args.get("path", "")))
         max_bytes = int(args.get("max_bytes", 5_242_880))
+        max_width = int(args.get("max_width", IMAGE_RESIZE_MAX_DIMENSION))
+        max_height = int(args.get("max_height", IMAGE_RESIZE_MAX_DIMENSION))
+        auto_resize = bool(args.get("auto_resize", True))
         data = resolved.path.read_bytes()
-        if len(data) > max_bytes:
-            raise ToolFailure("OUTPUT_TOO_LARGE", "Image exceeds max_bytes.", category="validation")
         mime_type, width, height = identify_image(data, resolved.path)
         if mime_type is None:
             raise ToolFailure("BINARY_FILE", "File is not a supported image.", category="validation")
+        original = {"bytes": len(data), "width": width, "height": height, "mime_type": mime_type}
+        resized = False
+        warnings: list[str] = []
+        if auto_resize and should_resize_image(len(data), width, height, max_bytes, max_width, max_height):
+            resized_data = resize_image_bytes(data, mime_type, max_width=max_width, max_height=max_height, max_bytes=max_bytes)
+            if resized_data is not None:
+                data, mime_type = resized_data
+                mime_type, width, height = identify_image(data, resolved.path)
+                resized = True
+            else:
+                warnings.append("auto_resize requested but Pillow is not installed or image resize failed")
+        if len(data) > max_bytes:
+            raise ToolFailure(
+                "OUTPUT_TOO_LARGE",
+                "Image exceeds max_bytes.",
+                category="validation",
+                details={"bytes": len(data), "max_bytes": max_bytes, "resize_attempted": auto_resize, "warnings": warnings},
+            )
         encoded = base64.b64encode(data).decode("ascii")
-        payload = {
+        payload: dict[str, Any] = {
             "path": resolved.display,
             "mime_type": mime_type,
             "bytes": len(data),
             "width": width,
             "height": height,
+            "resized": resized,
+            "original": original,
             "base64": encoded,
             "data_url": f"data:{mime_type};base64,{encoded}",
-            "warnings": [],
+            "warnings": warnings,
         }
         return payload
 
@@ -1391,48 +2084,104 @@ def parse_patch(patch: str) -> list[PatchOperation]:
     return operations
 
 
-def apply_update_hunks(content: str, hunks: list[list[str]]) -> str:
+@dataclass(frozen=True)
+class ParsedHunk:
+    old: list[str]
+    new: list[str]
+
+
+@dataclass(frozen=True)
+class MatchedHunk:
+    hunk_index: int
+    start: int
+    end: int
+    new: list[str]
+
+
+def apply_update_hunks(content: str, hunks: list[list[str]], path: str = "<patch>") -> str:
     if not hunks:
         return content
-    had_trailing_newline = content.endswith("\n")
-    lines = content.splitlines()
-    for hunk in hunks:
-        old: list[str] = []
-        new: list[str] = []
-        for raw in hunk:
-            if raw == "*** End of File":
-                continue
-            if not raw:
-                raise ToolFailure("PATCH_FAILED", "Invalid empty patch line.", category="validation")
-            marker = raw[0]
-            value = raw[1:] if marker in {" ", "-", "+"} else raw
-            if marker == " ":
-                old.append(value)
-                new.append(value)
-            elif marker == "-":
-                old.append(value)
-            elif marker == "+":
-                new.append(value)
-            else:
-                raise ToolFailure("PATCH_FAILED", "Update lines must start with space, '-' or '+'.", category="validation")
-        index = find_subsequence(lines, old)
-        if index < 0:
-            raise ToolFailure("PATCH_FAILED", "Patch context did not match.", category="validation")
-        lines = lines[:index] + new + lines[index + len(old) :]
-    updated = "\n".join(lines)
-    if had_trailing_newline or lines:
+    bom, text = strip_bom(content)
+    line_ending = detect_line_ending(text)
+    normalized = normalize_to_lf(text)
+    had_trailing_newline = normalized.endswith("\n")
+    lines = normalized.splitlines()
+    parsed = [parse_update_hunk(hunk) for hunk in hunks]
+    matched: list[MatchedHunk] = []
+    for index, hunk in enumerate(parsed):
+        if not hunk.old:
+            match_start = 0
+            match_count = 1
+        else:
+            matches = find_subsequence_all(lines, hunk.old)
+            match_count = len(matches)
+            match_start = matches[0] if matches else -1
+        if match_start < 0:
+            raise ToolFailure("PATCH_FAILED", f"Patch context did not match in {path}.", category="validation")
+        if match_count > 1:
+            raise ToolFailure(
+                "PATCH_FAILED",
+                f"Patch context matched {match_count} locations in {path}; add more context.",
+                category="validation",
+            )
+        matched.append(MatchedHunk(index, match_start, match_start + len(hunk.old), hunk.new))
+
+    matched.sort(key=lambda item: item.start)
+    for previous, current in zip(matched, matched[1:]):
+        if previous.end > current.start:
+            raise ToolFailure(
+                "PATCH_FAILED",
+                f"Patch hunks {previous.hunk_index} and {current.hunk_index} overlap in {path}.",
+                category="validation",
+            )
+
+    updated_lines = list(lines)
+    for matched_hunk in sorted(matched, key=lambda item: item.start, reverse=True):
+        updated_lines = updated_lines[: matched_hunk.start] + matched_hunk.new + updated_lines[matched_hunk.end :]
+    updated = "\n".join(updated_lines)
+    if had_trailing_newline and (updated_lines or updated == ""):
         updated += "\n"
-    return updated
+    elif not text and updated_lines:
+        updated += "\n"
+    return bom + restore_line_endings(updated, line_ending)
+
+
+def parse_update_hunk(hunk: list[str]) -> ParsedHunk:
+    old: list[str] = []
+    new: list[str] = []
+    for raw in hunk:
+        if raw == "*** End of File":
+            continue
+        if not raw:
+            raise ToolFailure("PATCH_FAILED", "Invalid empty patch line.", category="validation")
+        marker = raw[0]
+        value = raw[1:] if marker in {" ", "-", "+"} else raw
+        if marker == " ":
+            old.append(value)
+            new.append(value)
+        elif marker == "-":
+            old.append(value)
+        elif marker == "+":
+            new.append(value)
+        else:
+            raise ToolFailure("PATCH_FAILED", "Update lines must start with space, '-' or '+'.", category="validation")
+    return ParsedHunk(old=old, new=new)
 
 
 def find_subsequence(lines: list[str], needle: list[str]) -> int:
+    matches = find_subsequence_all(lines, needle)
+    return matches[0] if matches else -1
+
+
+def find_subsequence_all(lines: list[str], needle: list[str]) -> list[int]:
     if not needle:
-        return 0
+        return [0]
     limit = len(lines) - len(needle) + 1
+    matches: list[int] = []
     for index in range(max(0, limit)):
         if lines[index : index + len(needle)] == needle:
-            return index
-    return -1
+            matches.append(index)
+    return matches
 
 
 def walk_files(root: Path) -> list[Path]:
@@ -1462,33 +2211,316 @@ def find_literal(line: str, query: str, case_sensitive: bool) -> Any:
 
 
 def shlex_split(command: str) -> list[str]:
-    return shlex.split(command, posix=True)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    return list(lexer)
 
 
-def strip_redirection_prefix(token: str) -> str:
-    return re.sub(r"^\d*(?:>>?|<<?|<>|&>>?|[<>]&)", "", token, count=1)
+def command_executables(tokens: list[str]) -> list[str]:
+    executables: list[str] = []
+    expect_command = True
+    for index, token in enumerate(tokens):
+        if not token:
+            continue
+        if token in SHELL_CONTROL_TOKENS:
+            expect_command = True
+            continue
+        if token in REDIRECTION_TOKENS or token in HEREDOC_TOKENS:
+            expect_command = False
+            continue
+        if token.isdigit() and index + 1 < len(tokens) and tokens[index + 1] in REDIRECTION_TOKENS:
+            continue
+        if expect_command:
+            if is_env_assignment_token(token):
+                continue
+            executables.append(token)
+            expect_command = False
+    return executables
 
 
-def command_path_candidates(token: str) -> list[str]:
-    if token in {"|", "||", "&", "&&", ";", "(", ")"}:
-        return []
-    stripped = strip_redirection_prefix(token)
-    if not stripped or stripped in {"-", "--"}:
-        return []
-    candidates = [stripped] if is_path_like_token(stripped) else []
-    if "=" in stripped and not stripped.startswith("="):
-        _key, value = stripped.split("=", 1)
-        if value and is_path_like_token(value):
-            candidates.append(value)
+def explicit_command_path_candidates(tokens: list[str]) -> list[str]:
+    candidates: list[str] = []
+    index = 0
+    current_command: str | None = None
+    current_args: list[str] = []
+    while index < len(tokens):
+        token = tokens[index]
+        if token in SHELL_CONTROL_TOKENS:
+            candidates.extend(command_argument_path_candidates(current_command, current_args))
+            current_command = None
+            current_args = []
+            index += 1
+            continue
+        if token.isdigit() and index + 1 < len(tokens) and tokens[index + 1] in REDIRECTION_TOKENS:
+            index += 1
+            continue
+        if token in REDIRECTION_TOKENS:
+            if index + 1 < len(tokens):
+                candidates.append(tokens[index + 1])
+            index += 2
+            continue
+        if token in HEREDOC_TOKENS:
+            index += 2
+            continue
+        if current_command is None:
+            if not is_env_assignment_token(token):
+                current_command = token
+        else:
+            current_args.append(token)
+        index += 1
+    candidates.extend(command_argument_path_candidates(current_command, current_args))
     return list(dict.fromkeys(candidates))
 
 
-def is_path_like_token(value: str) -> bool:
-    if value.startswith(("/", "~", ".", "../")) or "/" in value:
-        return True
-    if len(value) > 255:
+def command_argument_path_candidates(command: str | None, args: list[str]) -> list[str]:
+    if not command:
+        return []
+    name = PurePosixPath(command.replace("\\", "/")).name.lower()
+    if name == "env":
+        candidates, wrapped_command, wrapped_args = env_wrapped_command(args)
+        if wrapped_command is not None:
+            candidates.extend(command_argument_path_candidates(wrapped_command, wrapped_args))
+        return candidates
+    if name in PATH_ARGUMENT_COMMANDS:
+        return [arg for arg in args if is_inspectable_path_argument(arg)]
+    if name in PATTERN_THEN_PATH_COMMANDS:
+        return pattern_command_path_candidates(args)
+    if name == "find":
+        return find_command_path_candidates(args)
+    if name in SCRIPT_COMMANDS:
+        return script_command_path_candidates(name, args)
+    return []
+
+
+def inline_script_command(command: str) -> dict[str, str] | None:
+    try:
+        tokens = shlex_split(command)
+    except ValueError:
+        tokens = command.split()
+    index = 0
+    current_command: str | None = None
+    current_args: list[str] = []
+    while index < len(tokens):
+        token = tokens[index]
+        if token in SHELL_CONTROL_TOKENS:
+            result = inline_script_segment(current_command, current_args)
+            if result is not None:
+                return result
+            current_command = None
+            current_args = []
+            index += 1
+            continue
+        if token.isdigit() and index + 1 < len(tokens) and tokens[index + 1] in REDIRECTION_TOKENS:
+            index += 1
+            continue
+        if token in HEREDOC_TOKENS:
+            result = stdin_script_segment(current_command, current_args, token)
+            if result is not None:
+                return result
+            index += 2
+            continue
+        if token in REDIRECTION_TOKENS:
+            index += 2
+            continue
+        if current_command is None:
+            if not is_env_assignment_token(token):
+                current_command = token
+        else:
+            current_args.append(token)
+        index += 1
+    return inline_script_segment(current_command, current_args)
+
+
+def inline_script_segment(command: str | None, args: list[str]) -> dict[str, str] | None:
+    if not command:
+        return None
+    name = PurePosixPath(command.replace("\\", "/")).name.lower()
+    if name == "env":
+        _candidates, wrapped_command, wrapped_args = env_wrapped_command(args)
+        return inline_script_segment(wrapped_command, wrapped_args)
+    if name in {"bash", "sh", "zsh"}:
+        for arg in args:
+            if arg.startswith("-") and "c" in arg.lstrip("-"):
+                return {"command": name, "option": arg}
+        return None
+    if name in {"python", "python3"}:
+        if "-c" in args:
+            return {"command": name, "option": "-c"}
+        if "-" in args:
+            return {"command": name, "option": "-"}
+        return None
+    if name == "node":
+        for option in ("-e", "--eval", "-p", "--print"):
+            if option in args:
+                return {"command": name, "option": option}
+    if name in {"ruby", "perl"} and "-e" in args:
+        return {"command": name, "option": "-e"}
+    return None
+
+
+def env_wrapped_command(args: list[str]) -> tuple[list[str], str | None, list[str]]:
+    candidates: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if arg in {"-S", "--split-string"}:
+            if index + 1 >= len(args):
+                return candidates, None, []
+            return env_split_command(candidates, args[index + 1])
+        if arg.startswith("--split-string="):
+            return env_split_command(candidates, arg.split("=", 1)[1])
+        if arg.startswith("-S") and arg != "-S":
+            return env_split_command(candidates, arg[2:])
+        if arg in {"-C", "--chdir"}:
+            if index + 1 >= len(args):
+                return candidates, None, []
+            candidates.append(args[index + 1])
+            index += 2
+            continue
+        if arg.startswith("--chdir="):
+            candidates.append(arg.split("=", 1)[1])
+            index += 1
+            continue
+        if arg.startswith("-C") and arg != "-C":
+            candidates.append(arg[2:])
+            index += 1
+            continue
+        if arg in ENV_OPTIONS_WITH_ARGUMENT:
+            index += 2
+            continue
+        if any(arg.startswith(f"{option}=") for option in ENV_LONG_OPTIONS_WITH_ARGUMENT):
+            index += 1
+            continue
+        if any(arg.startswith(f"{option}=") for option in ENV_LONG_OPTIONS_WITH_OPTIONAL_ARGUMENT):
+            index += 1
+            continue
+        if any(arg.startswith(prefix) and arg != prefix for prefix in ENV_SHORT_OPTIONS_WITH_ATTACHED_ARGUMENT):
+            index += 1
+            continue
+        if arg in ENV_FLAG_OPTIONS:
+            index += 1
+            continue
+        if arg.startswith("-") or is_env_assignment_token(arg):
+            index += 1
+            continue
+        return candidates, arg, args[index + 1 :]
+    if index < len(args):
+        return candidates, args[index], args[index + 1 :]
+    return candidates, None, []
+
+
+def env_split_command(candidates: list[str], command: str) -> tuple[list[str], str | None, list[str]]:
+    try:
+        tokens = shlex_split(command)
+    except ValueError:
+        tokens = command.split()
+    if not tokens:
+        return candidates, None, []
+    return candidates, tokens[0], tokens[1:]
+
+
+def stdin_script_segment(command: str | None, args: list[str], redirection: str) -> dict[str, str] | None:
+    if not command:
+        return None
+    name = PurePosixPath(command.replace("\\", "/")).name.lower()
+    if name not in SCRIPT_COMMANDS:
+        return None
+    if name in {"python", "python3"} and "-m" in args:
+        return None
+    for arg in args:
+        if not arg.startswith("-") or arg == "-":
+            return None
+    return {"command": name, "option": redirection}
+
+
+def pattern_command_path_candidates(args: list[str]) -> list[str]:
+    candidates: list[str] = []
+    pattern_consumed = False
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in {"-e", "-f", "--regexp", "--file", "-g", "--glob"}:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if not pattern_consumed:
+            pattern_consumed = True
+            continue
+        if is_inspectable_path_argument(arg):
+            candidates.append(arg)
+    return candidates
+
+
+def find_command_path_candidates(args: list[str]) -> list[str]:
+    candidates: list[str] = []
+    for arg in args:
+        if arg in {"!", "(", ")"} or arg.startswith("-"):
+            break
+        if is_inspectable_path_argument(arg):
+            candidates.append(arg)
+    return candidates
+
+
+def script_command_path_candidates(command_name: str, args: list[str]) -> list[str]:
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if command_name in {"bash", "sh", "zsh"} and arg.startswith("-") and "c" in arg.lstrip("-"):
+            return []
+        if command_name in {"python", "python3"} and arg == "-c":
+            return []
+        if command_name == "node" and arg in {"-e", "--eval", "-p", "--print"}:
+            return []
+        if command_name in {"ruby", "perl"} and arg == "-e":
+            return []
+        if arg in {"-m", "--require", "-r"}:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if command_name.startswith("python") and arg == "-":
+            return []
+        return [arg] if is_inspectable_path_argument(arg) else []
+    return []
+
+
+def is_env_assignment_token(token: str) -> bool:
+    return bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token))
+
+
+def is_inspectable_path_argument(token: str) -> bool:
+    if not token or token.startswith("-"):
         return False
-    return "." in PurePosixPath(value).name
+    normalized = token.replace("\\", "/")
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", normalized):
+        return False
+    if normalized.startswith(("/", "~", "./", "../")) or re.match(r"^[A-Za-z]:/", normalized):
+        return True
+    if "/" in normalized:
+        return True
+    return "." in PurePosixPath(normalized).name
+
+
+def is_literal_network_reference_command(command: str) -> bool:
+    try:
+        tokens = shlex_split(command)
+    except ValueError:
+        return False
+    executables = command_executables(tokens)
+    if not executables:
+        return False
+    return all(
+        PurePosixPath(executable.replace("\\", "/")).name.lower() in NETWORK_LITERAL_COMMANDS
+        for executable in executables
+    )
 
 
 def entry_for_path(path: Path, root: Path) -> dict[str, Any]:
@@ -1598,19 +2630,26 @@ class LandlockPathBeneathAttr(ctypes.Structure):
     _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int)]
 
 
-_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC: Any | None = None
+
+
+def landlock_libc() -> Any:
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    return _LIBC
 
 
 def libc_syscall(number: int, *args: Any) -> int:
     ctypes.set_errno(0)
-    return int(_LIBC.syscall(number, *args))
+    return int(landlock_libc().syscall(number, *args))
 
 
 def landlock_abi_version() -> int:
     if sys.platform != "linux":
         raise ToolFailure(
             "SANDBOX_UNAVAILABLE",
-            "exec_command requires Linux Landlock support for kernel filesystem confinement.",
+            "Linux Landlock filesystem confinement is unavailable on this platform.",
             category="security",
         )
     version = libc_syscall(SYS_LANDLOCK_CREATE_RULESET, 0, 0, LANDLOCK_CREATE_RULESET_VERSION)
@@ -1618,7 +2657,7 @@ def landlock_abi_version() -> int:
         err = ctypes.get_errno()
         raise ToolFailure(
             "SANDBOX_UNAVAILABLE",
-            "Linux Landlock is unavailable; exec_command refuses to run without kernel filesystem confinement.",
+            "Linux Landlock filesystem confinement is unavailable on this host.",
             category="security",
             details={"errno": err, "reason": os.strerror(err) if err else "unknown"},
         )
@@ -1715,7 +2754,7 @@ def add_landlock_path(ruleset_fd: int, path: Path, allowed_access: int, *, requi
 
 
 def restrict_self_with_landlock(ruleset_fd: int) -> None:
-    rc = int(_LIBC.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+    rc = int(landlock_libc().prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
     if rc != 0:
         os._exit(126)
     rc = libc_syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0)
@@ -1725,6 +2764,11 @@ def restrict_self_with_landlock(ruleset_fd: int) -> None:
         os.close(ruleset_fd)
     except OSError:
         pass
+
+
+def landlock_exec_argv(ruleset_fd: int, cmd: str) -> list[str]:
+    helper = Path(__file__).with_name("landlock_exec.py")
+    return [sys.executable, str(helper), str(ruleset_fd), cmd]
 
 
 def guard_allow_roots() -> list[str]:
@@ -1755,7 +2799,7 @@ def guard_allow_roots() -> list[str]:
             str(resolved).startswith(prefix) for prefix in ("/usr", "/bin", "/sbin", "/lib", "/lib64", str(Path(sys.prefix).resolve()))
         ):
             roots.add(str(resolved))
-    for item in os.environ.get("CODEX_TOOL_RUNTIME_EXEC_ALLOW_ROOTS", "").split(os.pathsep):
+    for item in os.environ.get(f"{ENV_PREFIX}_EXEC_ALLOW_ROOTS", "").split(os.pathsep):
         if not item:
             continue
         try:
@@ -1839,11 +2883,128 @@ def identify_image(data: bytes, path: Path) -> tuple[str | None, int | None, int
         height = int.from_bytes(data[8:10], "little")
         return "image/gif", width, height
     if data.startswith(b"\xff\xd8"):
-        return "image/jpeg", None, None
+        width, height = identify_jpeg_size(data)
+        return "image/jpeg", width, height
+    if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
+        width, height = identify_webp_size(data)
+        return "image/webp", width, height
     guessed, _ = mimetypes.guess_type(path.name)
     if guessed and guessed.startswith("image/"):
         return guessed, None, None
     return None, None, None
+
+
+def identify_jpeg_size(data: bytes) -> tuple[int | None, int | None]:
+    index = 2
+    while index + 9 < len(data):
+        while index < len(data) and data[index] == 0xFF:
+            index += 1
+        if index >= len(data):
+            break
+        marker = data[index]
+        index += 1
+        if marker in {0xD8, 0xD9}:
+            continue
+        if marker == 0xDA or index + 2 > len(data):
+            break
+        segment_length = int.from_bytes(data[index : index + 2], "big")
+        if segment_length < 2 or index + segment_length > len(data):
+            break
+        if marker in {
+            0xC0,
+            0xC1,
+            0xC2,
+            0xC3,
+            0xC5,
+            0xC6,
+            0xC7,
+            0xC9,
+            0xCA,
+            0xCB,
+            0xCD,
+            0xCE,
+            0xCF,
+        } and segment_length >= 7:
+            height = int.from_bytes(data[index + 3 : index + 5], "big")
+            width = int.from_bytes(data[index + 5 : index + 7], "big")
+            return width, height
+        index += segment_length
+    return None, None
+
+
+def identify_webp_size(data: bytes) -> tuple[int | None, int | None]:
+    if len(data) < 30:
+        return None, None
+    chunk = data[12:16]
+    if chunk == b"VP8X" and len(data) >= 30:
+        width = int.from_bytes(data[24:27], "little") + 1
+        height = int.from_bytes(data[27:30], "little") + 1
+        return width, height
+    if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+        width = int.from_bytes(data[26:28], "little") & 0x3FFF
+        height = int.from_bytes(data[28:30], "little") & 0x3FFF
+        return width, height
+    if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+        bits = int.from_bytes(data[21:25], "little")
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+        return width, height
+    return None, None
+
+
+def should_resize_image(
+    size_bytes: int,
+    width: int | None,
+    height: int | None,
+    max_bytes: int,
+    max_width: int,
+    max_height: int,
+) -> bool:
+    if size_bytes > max_bytes:
+        return True
+    if width is not None and width > max_width:
+        return True
+    if height is not None and height > max_height:
+        return True
+    return False
+
+
+def resize_image_bytes(
+    data: bytes,
+    mime_type: str,
+    *,
+    max_width: int,
+    max_height: int,
+    max_bytes: int,
+) -> tuple[bytes, str] | None:
+    try:
+        from io import BytesIO
+        from PIL import Image  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        image = Image.open(BytesIO(data))
+        image.thumbnail((max_width, max_height))
+        output = BytesIO()
+        output_format = "JPEG" if mime_type == "image/jpeg" else "PNG" if mime_type == "image/png" else "WEBP"
+        save_kwargs: dict[str, Any] = {}
+        if output_format in {"JPEG", "WEBP"}:
+            save_kwargs["quality"] = 85
+            save_kwargs["optimize"] = True
+        if output_format == "JPEG" and image.mode not in {"RGB", "L"}:
+            image = image.convert("RGB")
+        image.save(output, format=output_format, **save_kwargs)
+        resized = output.getvalue()
+        if len(resized) > max_bytes and output_format in {"JPEG", "WEBP"}:
+            for quality in (75, 65, 55):
+                output = BytesIO()
+                image.save(output, format=output_format, quality=quality, optimize=True)
+                resized = output.getvalue()
+                if len(resized) <= max_bytes:
+                    break
+        return resized, mime_type
+    except Exception:
+        return None
 
 
 class JsonRpcError(Exception):
@@ -1883,12 +3044,18 @@ def rpc_params(request: dict[str, Any]) -> dict[str, Any]:
 
 def validate_initialize_params(params: dict[str, Any]) -> None:
     requested = params.get("protocolVersion")
-    if requested is not None and requested != PROTOCOL_VERSION:
+    if requested is None:
+        return
+    if not protocol_version_is_supported(requested):
         raise JsonRpcError(
             -32602,
             "Unsupported MCP protocol version",
             {"supported": [PROTOCOL_VERSION], "received": requested},
         )
+
+
+def protocol_version_is_supported(version: Any) -> bool:
+    return isinstance(version, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", version) is not None and version >= PROTOCOL_VERSION
 
 
 def tool_result(payload: dict[str, Any], *, is_error: bool, content: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -2014,7 +3181,7 @@ def tool_definition(name: str) -> dict[str, Any]:
         "list_dir": "List directory entries inside the configured workspace.",
         "list_files": "List workspace files using glob filters.",
         "search_text": "Search UTF-8 workspace files for text or regex matches.",
-        "apply_patch": "Apply a Codex-style patch envelope transactionally inside the workspace.",
+        "apply_patch": "Apply a patch envelope transactionally inside the workspace.",
         "exec_command": "Run a bounded command in the workspace under runtime policy.",
         "write_stdin": "Write characters to a server-managed running command session.",
         "kill_session": "Terminate a server-managed running command session.",
@@ -2126,7 +3293,6 @@ def input_schemas() -> dict[str, dict[str, Any]]:
                 "stdin": {**string, "default": ""},
                 "tty": {**boolean, "default": False},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}, "default": {}},
-                "permission_grant_id": string,
             },
             ["cmd"],
         ),
@@ -2176,6 +3342,7 @@ def input_schemas() -> dict[str, dict[str, Any]]:
                         "long_timeout",
                         "sensitive_env",
                         "shell_expansion",
+                        INLINE_SCRIPT_PERMISSION,
                         "privileged_executable",
                         "write_generated_or_ignored",
                     ],
@@ -2191,6 +3358,9 @@ def input_schemas() -> dict[str, dict[str, Any]]:
             {
                 "path": {**string, "minLength": 1},
                 "max_bytes": {**integer, "minimum": 1024, "maximum": 10485760, "default": 5242880},
+                "max_width": {**integer, "minimum": 1, "maximum": 10000, "default": IMAGE_RESIZE_MAX_DIMENSION},
+                "max_height": {**integer, "minimum": 1, "maximum": 10000, "default": IMAGE_RESIZE_MAX_DIMENSION},
+                "auto_resize": {**boolean, "default": True},
                 "output": {**string, "enum": ["mcp_image", "data_url"], "default": "mcp_image"},
             },
             ["path"],
@@ -2199,7 +3369,7 @@ def input_schemas() -> dict[str, dict[str, Any]]:
 
 
 class MCPHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "CodexToolRuntimeMCP/0.1"
+    server_version = "CodingToolsMCP/0.1"
 
     @property
     def runtime(self) -> Runtime:
@@ -2229,7 +3399,7 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         protocol_version = self.headers.get("MCP-Protocol-Version")
-        if protocol_version and protocol_version != PROTOCOL_VERSION:
+        if protocol_version and not protocol_version_is_supported(protocol_version):
             self.send_json(
                 {
                     "jsonrpc": "2.0",
@@ -2380,6 +3550,8 @@ class MCPHandler(http.server.BaseHTTPRequestHandler):
                 return None
             elif method == "ping":
                 result = {}
+            elif method == "logging/setLevel":
+                result = self.runtime.set_logging_level(params)
             elif method == "tools/list":
                 result = self.runtime.list_tools()
             elif method == "tools/call":
@@ -2427,9 +3599,18 @@ class RuntimeHTTPServer(http.server.ThreadingHTTPServer):
 
 
 def run_http(args: argparse.Namespace) -> int:
-    workspace = Path(args.workspace or os.environ.get("CODEX_TOOL_RUNTIME_WORKSPACE") or os.getcwd())
-    runtime = Runtime(workspace, enable_view_image=args.enable_view_image)
+    workspace = Path(args.workspace or os.environ.get("CODING_TOOLS_MCP_WORKSPACE") or os.getcwd())
+    runtime = Runtime(
+        workspace,
+        enable_view_image=args.enable_view_image,
+        dangerously_skip_all_permissions=args.dangerously_skip_all_permissions,
+    )
     server = RuntimeHTTPServer((args.host, args.port), MCPHandler, runtime)
+    if args.dangerously_skip_all_permissions:
+        print(
+            "WARNING: --dangerously-skip-all-permissions is enabled; permission-gated operations will be auto-granted.",
+            file=sys.stderr,
+        )
     print(f"{SERVER_NAME} listening on http://{args.host}:{args.port}/mcp", file=sys.stderr)
     try:
         server.serve_forever()
@@ -2441,8 +3622,17 @@ def run_http(args: argparse.Namespace) -> int:
 
 
 def run_stdio(args: argparse.Namespace) -> int:
-    workspace = Path(args.workspace or os.environ.get("CODEX_TOOL_RUNTIME_WORKSPACE") or os.getcwd())
-    runtime = Runtime(workspace, enable_view_image=args.enable_view_image)
+    workspace = Path(args.workspace or os.environ.get("CODING_TOOLS_MCP_WORKSPACE") or os.getcwd())
+    runtime = Runtime(
+        workspace,
+        enable_view_image=args.enable_view_image,
+        dangerously_skip_all_permissions=args.dangerously_skip_all_permissions,
+    )
+    if args.dangerously_skip_all_permissions:
+        print(
+            "WARNING: --dangerously-skip-all-permissions is enabled; permission-gated operations will be auto-granted.",
+            file=sys.stderr,
+        )
     dispatcher = StdioDispatcher(runtime)
     for line in sys.stdin:
         if not line.strip():
@@ -2492,6 +3682,8 @@ class StdioDispatcher:
                 return None
             elif method == "ping":
                 result = {}
+            elif method == "logging/setLevel":
+                result = self.runtime.set_logging_level(params)
             elif method == "tools/list":
                 result = self.runtime.list_tools()
             elif method == "tools/call":
@@ -2517,16 +3709,24 @@ class StdioDispatcher:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Serve Codex-style coding runtime primitives over MCP.")
-    parser.add_argument("--workspace", help="workspace root; defaults to CODEX_TOOL_RUNTIME_WORKSPACE or cwd")
+    parser = argparse.ArgumentParser(description="Serve workspace-confined coding tools over MCP.")
+    parser.add_argument("--workspace", help="workspace root; defaults to CODING_TOOLS_MCP_WORKSPACE or cwd")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--stdio", action="store_true", help="serve newline-delimited JSON-RPC over stdio")
     parser.add_argument(
         "--enable-view-image",
         action="store_true",
-        default=os.environ.get("CODEX_TOOL_RUNTIME_ENABLE_VIEW_IMAGE", "1") != "0",
+        default=os.environ.get("CODING_TOOLS_MCP_ENABLE_VIEW_IMAGE", "1") != "0",
         help="enable the P1 view_image tool",
+    )
+    parser.add_argument(
+        "--dangerously-skip-all-permissions",
+        action="store_true",
+        help=(
+            "dangerous: auto-grant permission-gated operations when the MCP client cannot elicit approvals; "
+            "workspace path boundaries still apply"
+        ),
     )
     return parser
 

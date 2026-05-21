@@ -7,10 +7,10 @@ from tests.compliance.mcp_client import MCPClient, MCPError
 from tests.compliance.test_support import ComplianceTestCase
 
 
-VECTORS = ROOT / "tests" / "compliance" / "codex_compat" / "semantic_vectors.json"
+VECTORS = ROOT / "tests" / "compliance" / "runtime_semantics" / "semantic_vectors.json"
 
 
-class CodexCompatibilityTests(ComplianceTestCase):
+class RuntimeSemanticsTests(ComplianceTestCase):
     def test_apply_patch_envelope_semantic_vectors(self) -> None:
         vectors = json.loads(VECTORS.read_text(encoding="utf-8"))
         for case in vectors["apply_patch"]:
@@ -37,7 +37,7 @@ class CodexCompatibilityTests(ComplianceTestCase):
                                 continue
                             self.assertTrue(read.get("isError"), f"deleted path should be unreadable: {deleted}")
 
-    def test_session_semantics_match_codex_style_exec_and_stdin(self) -> None:
+    def test_session_semantics_match_runtime_exec_and_stdin(self) -> None:
         with self.session_for_fixture("long-running-project") as (_workspace, client):
             started = client.call_tool(
                 "exec_command",
