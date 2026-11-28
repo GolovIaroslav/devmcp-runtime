@@ -1632,13 +1632,13 @@ Maven home: /usr/share/maven
                     ),
                     ("exec_command", {"argv": [missing_executable]}),
                 )
-                for tool_name, arguments in cases:
+                for request_id, (tool_name, arguments) in enumerate(cases, start=1):
                     with self.subTest(tool=tool_name):
                         response = dispatch_rpc(
                             runtime,
                             {
                                 "jsonrpc": "2.0",
-                                "id": 1,
+                                "id": request_id,
                                 "method": "tools/call",
                                 "params": {
                                     "name": tool_name,

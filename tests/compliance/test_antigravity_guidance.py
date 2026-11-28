@@ -1,6 +1,7 @@
 """Regression checks for the no-input Antigravity visual guide."""
 
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +9,18 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from coding_tools_mcp import antigravity_guidance as guide
+
+
+def _system_python_has_pillow() -> bool:
+    try:
+        check = subprocess.run(
+            [str(guide.SYSTEM_PYTHON), "-c", "import PIL"],
+            capture_output=True,
+            timeout=5,
+        )
+    except OSError:
+        return False
+    return check.returncode == 0
 
 
 class AntigravityGuidanceTests(unittest.TestCase):
@@ -87,6 +100,7 @@ class AntigravityGuidanceTests(unittest.TestCase):
             "deny",
         )
 
+    @unittest.skipUnless(_system_python_has_pillow(), "system Python has no Pillow")
     def test_workspace_hook_is_scoped_not_global(self) -> None:
         root = self.run_dir / "guided"
         self.assertEqual(guide.prepare_workspace(root), root)

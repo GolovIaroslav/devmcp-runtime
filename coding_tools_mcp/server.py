@@ -2984,7 +2984,7 @@ class Runtime:
         else:
             item = self._exact_project(path)
             projects = [item] if item is not None else []
-        result = {
+        result: dict[str, Any] = {
             "projects": projects,
             "active_project": self.active_project,
             "project_roots": [str(root) for root in self.project_roots],

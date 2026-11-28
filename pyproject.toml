@@ -70,6 +70,6 @@ python_version = "3.11"
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]
-module = ["PySide6.*"]
-# PySide6 is an optional GUI extra and does not ship complete mypy stubs.
+module = ["PySide6.*", "PIL.*"]
+# PySide6 and Pillow are optional extras; mypy should not require them.
 ignore_missing_imports = true
