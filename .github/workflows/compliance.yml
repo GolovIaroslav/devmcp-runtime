@@ -41,6 +41,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v3
+
       - name: Install Linux execution sandbox
         run: |
           sudo apt-get update -qq
@@ -186,6 +189,7 @@ jobs:
       - uses: actions/setup-python@v6.2.0
         with:
           python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@v3
       - name: Install Linux sandbox and runtime
         run: |
           sudo apt-get update -qq
