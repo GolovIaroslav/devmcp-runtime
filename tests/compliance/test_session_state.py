@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from coding_tools_mcp.managed_worktree import (
+    RegisteredWorktree,
     attach_existing_branch_worktree,
     cleanup_managed_worktree,
     create_managed_worktree,
@@ -20,6 +21,37 @@ from coding_tools_mcp.session_state import LogicalContextRegistry, SharedJobRegi
 
 
 class SessionStateRegistryTests(unittest.TestCase):
+    def test_cleanup_preserves_worktree_when_directory_inspection_fails(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            canonical = root / "repo"
+            managed = root / "managed"
+            worktree = managed / "bound"
+            canonical.mkdir()
+            worktree.mkdir(parents=True)
+            record = RegisteredWorktree(worktree.resolve(), None, None)
+            for error in (PermissionError("access denied"), OSError("unavailable")):
+                with (
+                    self.subTest(error=type(error).__name__),
+                    patch(
+                        "coding_tools_mcp.managed_worktree.managed_worktree_root",
+                        return_value=managed,
+                    ),
+                    patch(
+                        "coding_tools_mcp.managed_worktree.registered_managed_worktrees",
+                        return_value=[record],
+                    ),
+                    patch("pathlib.Path.is_dir", side_effect=error),
+                    patch(
+                        "coding_tools_mcp.managed_worktree.subprocess.run"
+                    ) as command,
+                ):
+                    self.assertEqual(
+                        cleanup_managed_worktree(canonical, worktree), "preserved_error"
+                    )
+                    command.assert_not_called()
+            self.assertTrue(worktree.exists())
+
     def test_context_tracks_canonical_effective_and_default_cwd(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -61,6 +93,22 @@ class SessionStateRegistryTests(unittest.TestCase):
             self.assertTrue(first.mutation_workspace_claimed)
             self.assertTrue(registry.claim_mutation_workspace(second))
             self.assertTrue(second.mutation_workspace_claimed)
+
+    def test_mutation_claims_are_independent_across_repositories(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            registry = LogicalContextRegistry()
+            first = registry.create(repo_a, repo_a, repo_a)
+            second = registry.create(repo_b, repo_b, repo_b)
+
+            self.assertFalse(registry.claim_mutation_workspace(first))
+            self.assertFalse(registry.claim_mutation_workspace(second))
+            self.assertEqual(first.effective_workspace_root, repo_a.resolve())
+            self.assertEqual(second.effective_workspace_root, repo_b.resolve())
 
     def test_mutation_claim_is_reused_after_context_workspace_isolated(self) -> None:
         with TemporaryDirectory() as tmp:

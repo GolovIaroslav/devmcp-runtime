@@ -36,6 +36,24 @@ class RuntimeFactory:
 
 
 class HTTPSessionManagerTests(unittest.TestCase):
+    def test_bound_http_session_rejects_foreign_principal_without_mutation(
+        self,
+    ) -> None:
+        factory = RuntimeFactory()
+        manager = HTTPSessionManager(factory)
+        try:
+            runtime = manager.create(principal="bearer:owner")
+            session_id = runtime.http_session_id
+            manager.release(session_id)
+            self.assertIsNone(manager.get(session_id, principal="bearer:foreign"))
+            self.assertFalse(manager.delete(session_id, principal="bearer:foreign"))
+            self.assertEqual(manager.stats()["active_requests"], 0)
+            self.assertIs(manager.get(session_id, principal="bearer:owner"), runtime)
+            manager.release(session_id)
+            self.assertTrue(manager.delete(session_id, principal="bearer:owner"))
+        finally:
+            manager.close()
+
     def test_closed_peer_during_response_write_is_not_a_server_failure(self) -> None:
         class ClosedPeer:
             def write(self, _body: bytes) -> None:
@@ -303,6 +321,78 @@ class BearerAuthorizationTests(unittest.TestCase):
         FakeHandler.headers = {"Authorization": "Bearer some-random-attacker-token"}
         self.assertFalse(MCPHandler.is_authorized(FakeHandler()))  # type: ignore[arg-type]
 
+    def test_bearer_principals_are_distinct_and_do_not_expose_tokens(self) -> None:
+        class FakeRuntime:
+            auth_token = None
+            auth_tokens = ("first-token", "second-token")
+            oauth_config = None
+
+            def auth_enabled(self) -> bool:
+                return True
+
+        class FakeHandler:
+            runtime = FakeRuntime()
+            headers = {"Authorization": "Bearer first-token"}
+            is_authorized = MCPHandler.is_authorized
+
+        handler = FakeHandler()
+        first = MCPHandler.authenticated_principal(handler)  # type: ignore[arg-type]
+        handler.headers = {"Authorization": "Bearer second-token"}
+        second = MCPHandler.authenticated_principal(handler)  # type: ignore[arg-type]
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first, second)
+        self.assertNotIn("first-token", str(first))
+        handler.headers = {"Authorization": "Bearer invalid"}
+        self.assertIsNone(MCPHandler.authenticated_principal(handler))  # type: ignore[arg-type]
+
+    def test_oauth_principal_survives_refresh_but_not_client_change(self) -> None:
+        from unittest.mock import patch
+
+        from coding_tools_mcp.oauth import OAuthConfig, create_access_token
+
+        base = "https://example.test"
+        config = OAuthConfig(password="test", server_url=base, token_secret=b"k" * 32)
+        for client_id in ("client-a", "client-b"):
+            config.registry.add_preregistered(
+                client_id, ("http://localhost/callback",), client_secret=None
+            )
+        with patch("coding_tools_mcp.oauth.time.time", return_value=time.time() - 10):
+            first = create_access_token(config, base, client_id="client-a")
+        with patch("coding_tools_mcp.oauth.time.time", return_value=time.time() - 1):
+            refreshed = create_access_token(config, base, client_id="client-a")
+        other = create_access_token(config, base, client_id="client-b")
+        self.assertNotEqual(first, refreshed)
+
+        class FakeRuntime:
+            auth_token = None
+            auth_tokens: tuple[str, ...] = ()
+            oauth_config = config
+
+            def auth_enabled(self) -> bool:
+                return True
+
+        class FakeHandler:
+            runtime = FakeRuntime()
+            headers = {"Authorization": "Bearer " + first}
+            is_authorized = MCPHandler.is_authorized
+
+            def oauth_base_url(self) -> str:
+                return base
+
+        handler = FakeHandler()
+        original = MCPHandler.authenticated_principal(handler)  # type: ignore[arg-type]
+        handler.headers = {"Authorization": "Bearer " + refreshed}
+        self.assertEqual(
+            MCPHandler.authenticated_principal(handler),
+            original,  # type: ignore[arg-type]
+        )
+        handler.headers = {"Authorization": "Bearer " + other}
+        self.assertNotEqual(
+            MCPHandler.authenticated_principal(handler),
+            original,  # type: ignore[arg-type]
+        )
+
     def test_server_discover_uninitialized(self) -> None:
         class FakeUninitRuntime:
             initialized = False
@@ -341,7 +431,7 @@ class BearerAuthorizationTests(unittest.TestCase):
             def __init__(self):
                 self.sessions = self
 
-            def get(self, session_id):
+            def get(self, session_id, *, principal: str | None = None):
                 class FakeRuntime:
                     http_session_id = session_id
                     protocol_version = "2025-11-25"

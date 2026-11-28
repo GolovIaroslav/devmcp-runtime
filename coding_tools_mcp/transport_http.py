@@ -31,6 +31,7 @@ def _runtime_evictable(runtime: Any) -> bool:
 class HTTPSessionRecord:
     runtime: Any
     last_seen: float
+    principal: str | None = None
     active_requests: int = 0
     closing: bool = False
 
@@ -45,7 +46,7 @@ class HTTPSessionManager:
         self._creating = 0
         self._closed = False
 
-    def create(self) -> Any:
+    def create(self, *, principal: str | None = None) -> Any:
         self.prune()
         evicted: HTTPSessionRecord | None = None
         with self._lock:
@@ -75,6 +76,7 @@ class HTTPSessionManager:
             record = HTTPSessionRecord(
                 runtime=runtime,
                 last_seen=time.monotonic(),
+                principal=principal,
                 active_requests=1,
             )
             with self._lock:
@@ -91,13 +93,13 @@ class HTTPSessionManager:
             if runtime is not None and not installed:
                 _close_runtime(runtime)
 
-    def get(self, session_id: str) -> Any | None:
+    def get(self, session_id: str, *, principal: str | None = None) -> Any | None:
         self.prune()
         with self._lock:
             if self._closed:
                 return None
             record = self._sessions.get(session_id)
-            if record is None or record.closing:
+            if record is None or record.closing or record.principal != principal:
                 return None
             record.last_seen = time.monotonic()
             record.active_requests += 1
@@ -117,11 +119,11 @@ class HTTPSessionManager:
         if close_record is not None:
             _close_runtime(close_record.runtime)
 
-    def delete(self, session_id: str) -> bool:
+    def delete(self, session_id: str, *, principal: str | None = None) -> bool:
         close_record: HTTPSessionRecord | None = None
         with self._lock:
             record = self._sessions.get(session_id)
-            if record is None:
+            if record is None or record.principal != principal:
                 return False
             record.closing = True
             if record.active_requests == 0:

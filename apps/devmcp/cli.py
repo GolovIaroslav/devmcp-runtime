@@ -8,6 +8,7 @@ does not weaken the new configuration model.
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
 import json
 import os
@@ -15,6 +16,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -26,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from coding_tools_mcp import __version__
+from coding_tools_mcp.audit import read_recent_events
 from coding_tools_mcp.config import (
     ConfigPaths,
     ensure_mcp_authorization_header,
@@ -47,6 +50,16 @@ MCP_SERVICE = "devmcp-runtime.service"
 TUNNEL_SERVICE = "devmcp-tunnel.service"
 MCP_PROCESS_MARKER = "-m apps.devmcp.cli serve"
 TUNNEL_PROCESS_MARKER = "-m apps.devmcp.cli tunnel run"
+UPDATE_RECOVERY_JOURNAL = "update-recovery.json"
+UPDATE_RECOVERY_SOURCE_DIR = "update-recovery-sources"
+INSTALLED_RUNTIME_IDENTITY_KEYS = (
+    "installed_runtime_sha",
+    "installed_runtime_branch",
+    "installed_runtime_development_mode",
+    "installed_runtime_installed_at",
+    "installed_runtime_source_repo",
+    "installed_runtime_dirty_build",
+)
 
 
 def _resolve_tunnel_bin() -> Path:
@@ -606,18 +619,41 @@ def _powershell_literal(value: str | Path) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _spawn_windows_cli(selected: ConfigPaths, args: list[str], log_file: Path) -> int:
+def _spawn_windows_cli(
+    selected: ConfigPaths,
+    args: list[str],
+    log_file: Path,
+    *,
+    delay_seconds: int = 0,
+    runner: list[str] | None = None,
+) -> int:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     error_file = log_file.with_name(f"{log_file.stem}.err{log_file.suffix}")
     run_dir = selected.root / "run"
     run_dir.mkdir(parents=True, exist_ok=True)
     pid_output = run_dir / f".spawn-{os.getpid()}-{time.time_ns()}.pid"
-    argument_list = ", ".join(
-        _powershell_literal(item) for item in ["-u", "-m", "apps.devmcp.cli", *args]
-    )
+    runner_argv = runner or [sys.executable, "-u", "-m", "apps.devmcp.cli"]
+    executable = runner_argv[0]
+    process_args = [*runner_argv[1:], *args]
+    argument_list = ", ".join(_powershell_literal(item) for item in process_args)
+    if delay_seconds:
+        # The short-lived launcher exits before the helper restarts our process tree.
+        # Encode the inner script so paths/arguments survive PowerShell's CLI parsing.
+        inner = (
+            f"Start-Sleep -Seconds {delay_seconds}; "
+            f"& {_powershell_literal(executable)} "
+            + " ".join(_powershell_literal(item) for item in process_args)
+            + "; exit $LASTEXITCODE"
+        )
+        encoded = base64.b64encode(inner.encode("utf-16le")).decode("ascii")
+        executable = "powershell.exe"
+        argument_list = ", ".join(
+            _powershell_literal(item)
+            for item in ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+        )
     command = (
         f"$env:DEVMCP_CONFIG_DIR = {_powershell_literal(selected.root)}; "
-        f"$p = Start-Process -FilePath {_powershell_literal(sys.executable)} "
+        f"$p = Start-Process -FilePath {_powershell_literal(executable)} "
         f"-ArgumentList @({argument_list}) -WindowStyle Hidden "
         f"-RedirectStandardOutput {_powershell_literal(log_file)} "
         f"-RedirectStandardError {_powershell_literal(error_file)} -PassThru; "
@@ -728,7 +764,9 @@ def _windows_start_mcp(
         print(f"Failed to start MCP server: {exc}", file=sys.stderr)
         return 1
     mcp_pid_file.write_text(str(pid), encoding="utf-8")
-    if not _wait_for_mcp_health():
+    # Startup reclaims stale linked worktrees before binding HTTP. On Windows,
+    # filesystem/antivirus overhead can exceed the ordinary 30-second budget.
+    if not _wait_for_mcp_health(timeout_seconds=180):
         _windows_kill_process_tree(pid)
         mcp_pid_file.unlink(missing_ok=True)
         print("MCP service failed to become healthy", file=sys.stderr)
@@ -895,6 +933,94 @@ def _logs(_: argparse.Namespace) -> int:
     sys.stdout.write(output)
     sys.stderr.write(stderr)
     return returncode
+
+
+def _summarize_audit_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    tool_counts: dict[str, int] = {}
+    tool_envelope_failures = 0
+    execution_successes = 0
+    execution_failures = 0
+    execution_outcomes_unknown = 0
+    timeouts = 0
+    truncated = 0
+    result_size_known_events = 0
+    result_size_unknown_events = 0
+    model_text_bytes = 0
+    structured_content_bytes = 0
+    mcp_result_bytes = 0
+    mcp_result_bytes_by_tool: dict[str, int] = {}
+
+    for event in events:
+        tool = event.get("tool")
+        tool_name = tool if isinstance(tool, str) and tool else "<unknown>"
+        tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
+        if event.get("ok") is False:
+            tool_envelope_failures += 1
+
+        command_success = event.get("command_success")
+        if command_success is True:
+            execution_successes += 1
+        elif command_success is False:
+            execution_failures += 1
+        else:
+            execution_outcomes_unknown += 1
+
+        if event.get("timed_out") is True:
+            timeouts += 1
+        if event.get("truncated") is True:
+            truncated += 1
+
+        size_values = (
+            event.get("model_text_bytes"),
+            event.get("structured_content_bytes"),
+            event.get("mcp_result_bytes"),
+        )
+        if all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            for value in size_values
+        ):
+            text_size, structured_size, result_size = size_values
+            assert isinstance(text_size, int)
+            assert isinstance(structured_size, int)
+            assert isinstance(result_size, int)
+            result_size_known_events += 1
+            model_text_bytes += text_size
+            structured_content_bytes += structured_size
+            mcp_result_bytes += result_size
+            mcp_result_bytes_by_tool[tool_name] = (
+                mcp_result_bytes_by_tool.get(tool_name, 0) + result_size
+            )
+        else:
+            result_size_unknown_events += 1
+
+    return {
+        "events_considered": len(events),
+        "tool_counts": dict(sorted(tool_counts.items())),
+        "tool_envelope_failures": tool_envelope_failures,
+        "execution_successes": execution_successes,
+        "execution_failures": execution_failures,
+        "execution_outcomes_unknown": execution_outcomes_unknown,
+        "timeouts": timeouts,
+        "truncated": truncated,
+        "result_size_known_events": result_size_known_events,
+        "result_size_unknown_events": result_size_unknown_events,
+        "model_text_bytes": model_text_bytes,
+        "structured_content_bytes": structured_content_bytes,
+        "mcp_result_bytes": mcp_result_bytes,
+        "mcp_result_bytes_by_tool": dict(sorted(mcp_result_bytes_by_tool.items())),
+    }
+
+
+def _audit_command(args: argparse.Namespace) -> int:
+    if args.audit_action != "report":
+        return 2
+    selected, _config_data = _config()
+    limit = min(max(1, int(args.limit)), 1000)
+    report = _summarize_audit_events(
+        read_recent_events(selected.audit_log, limit=limit)
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
 
 
 def _parse_value(raw: str) -> Any:
@@ -1151,6 +1277,84 @@ def _uv_tool_launcher(uv: str, command: str) -> Path | None:
     return launcher if launcher.is_file() else None
 
 
+def _uv_tool_directory(uv: str) -> Path | None:
+    result = subprocess.run(
+        [uv, "tool", "dir"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        return Path(result.stdout.strip()).resolve(strict=True)
+    except OSError:
+        return None
+
+
+def _running_from_uv_tool_environment(uv: str) -> bool:
+    """Return whether this CLI interpreter is inside uv's replaceable tool tree."""
+
+    tool_dir = _uv_tool_directory(uv)
+    if tool_dir is None:
+        return False
+    try:
+        Path(sys.executable).resolve().relative_to(tool_dir)
+    except ValueError:
+        return False
+    except OSError:
+        return False
+    return True
+
+
+def _schedule_windows_source_update(
+    source: Path, expected_sha: str, development_mode: bool, uv: str
+) -> int:
+    """Exit a uv-tool CLI before a source-runner replaces that tool environment."""
+
+    selected, _ = _config()
+    args = [
+        "service",
+        "update",
+        "--source",
+        str(source),
+        "--expected-sha",
+        expected_sha,
+    ]
+    if development_mode:
+        args.append("--development-mode")
+    runner = [
+        uv,
+        "run",
+        "--directory",
+        str(source),
+        "--project",
+        str(source),
+        "--frozen",
+        "python",
+        "-u",
+        "-m",
+        "apps.devmcp.cli",
+    ]
+    try:
+        pid = _spawn_windows_cli(
+            selected,
+            args,
+            selected.root / "logs" / "windows-cli-update.log",
+            delay_seconds=2,
+            runner=runner,
+        )
+    except OSError as exc:
+        print(f"Failed to schedule Windows source update: {exc}", file=sys.stderr)
+        return 1
+    print(
+        "Scheduled Windows DevMCP update from the validated source runner "
+        f"(PID {pid}); follow {selected.root / 'logs' / 'windows-cli-update.log'}"
+    )
+    return 0
+
+
 def _windows_devmcp_launcher() -> Path | None:
     invoked = Path(sys.argv[0]).expanduser()
     if invoked.name.lower() in {"devmcp", "devmcp.exe"} and invoked.is_file():
@@ -1260,6 +1464,191 @@ def _validated_runtime_source(raw_source: str) -> Path:
     return source
 
 
+def _installed_runtime_identity(config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: config[key] for key in INSTALLED_RUNTIME_IDENTITY_KEYS if key in config
+    }
+
+
+def _restore_installed_runtime_identity(
+    config: dict[str, Any], previous: dict[str, Any]
+) -> None:
+    for key in INSTALLED_RUNTIME_IDENTITY_KEYS:
+        config.pop(key, None)
+        if key in previous:
+            config[key] = previous[key]
+
+
+def _write_update_recovery_journal(
+    selected: ConfigPaths, record: dict[str, Any]
+) -> None:
+    target = selected.root / UPDATE_RECOVERY_JOURNAL
+    temporary = selected.root / f".{UPDATE_RECOVERY_JOURNAL}.tmp"
+    payload = json.dumps(record, indent=2, sort_keys=True) + "\n"
+    try:
+        temporary.write_text(payload, encoding="utf-8")
+        if os.name != "nt":
+            temporary.chmod(0o600)
+        os.replace(temporary, target)
+        if os.name != "nt":
+            target.chmod(0o600)
+    except OSError:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _runtime_source_at_sha(candidate: Path, expected_sha: str, git: str) -> Path | None:
+    try:
+        source = _validated_runtime_source(str(candidate))
+    except ValueError:
+        return None
+    head = subprocess.run(
+        [git, "-C", str(source), "rev-parse", "HEAD"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    if head.returncode != 0 or head.stdout.strip().lower() != expected_sha:
+        return None
+    status = subprocess.run(
+        [
+            git,
+            "-C",
+            str(source),
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    if status.returncode != 0 or status.stdout:
+        return None
+    return source
+
+
+def _prove_update_rollback_source_installable(
+    rollback_source: Path, selected: ConfigPaths, uv: str
+) -> None:
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix=".update-rollback-preflight-", dir=selected.root
+        ) as temporary:
+            isolated_root = Path(temporary)
+            environment = os.environ.copy()
+            environment["UV_TOOL_DIR"] = str(isolated_root / "tools")
+            environment["UV_TOOL_BIN_DIR"] = str(isolated_root / "bin")
+            install = subprocess.run(
+                [uv, "tool", "install", "--force", str(rollback_source)],
+                cwd=str(rollback_source),
+                env=environment,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=300,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(
+            "Exact previous DevMCP rollback package installability could not be proven"
+        ) from exc
+    if install.returncode != 0:
+        raise ValueError("Exact previous DevMCP rollback package is not installable")
+
+
+def _prepare_update_rollback_source(
+    source: Path,
+    previous_sha: str,
+    selected: ConfigPaths,
+    git: str,
+    uv: str | None = None,
+) -> Path:
+    if uv is None:
+        uv = _uv_executable()
+    if uv is None:
+        raise ValueError("uv is required to prove DevMCP rollback installability")
+    previous_sha = previous_sha.strip().lower()
+    if len(previous_sha) != 40 or any(
+        ch not in "0123456789abcdef" for ch in previous_sha
+    ):
+        raise ValueError(
+            "Installed DevMCP runtime has no exact previous SHA for package rollback"
+        )
+
+    commit = subprocess.run(
+        [git, "-C", str(source), "cat-file", "-e", f"{previous_sha}^{{commit}}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+    if commit.returncode != 0:
+        raise ValueError(
+            "Exact previous DevMCP commit is unavailable for package rollback"
+        )
+
+    recovery_root = selected.root / UPDATE_RECOVERY_SOURCE_DIR
+    try:
+        recovery_root.mkdir(parents=True, exist_ok=True)
+        recovery_source = Path(
+            tempfile.mkdtemp(prefix=f"{previous_sha}-", dir=recovery_root)
+        )
+        recovery_source.rmdir()
+    except OSError as exc:
+        raise ValueError("Unable to create local DevMCP rollback source") from exc
+
+    created = subprocess.run(
+        [
+            git,
+            "-C",
+            str(source),
+            "worktree",
+            "add",
+            "--detach",
+            str(recovery_source),
+            previous_sha,
+        ],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+    )
+    if created.returncode != 0:
+        raise ValueError("Unable to materialize exact previous DevMCP rollback source")
+    validated = _runtime_source_at_sha(recovery_source, previous_sha, git)
+    if validated is None:
+        raise ValueError("Materialized DevMCP rollback source is not exact and clean")
+    _prove_update_rollback_source_installable(validated, selected, uv)
+    for cleanup_args in (
+        ("reset", "--hard", previous_sha),
+        ("clean", "-ffdx"),
+    ):
+        cleanup = subprocess.run(
+            [git, "-C", str(recovery_source), *cleanup_args],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        if cleanup.returncode != 0:
+            raise ValueError(
+                "Unable to restore exact DevMCP rollback source after preflight"
+            )
+    validated_after_preflight = _runtime_source_at_sha(
+        recovery_source, previous_sha, git
+    )
+    if validated_after_preflight is None:
+        raise ValueError(
+            "DevMCP rollback source changed during installability preflight"
+        )
+    return validated_after_preflight
+
+
 def _service_update(args: argparse.Namespace) -> int:
     try:
         source = _validated_runtime_source(args.source)
@@ -1339,6 +1728,57 @@ def _service_update(args: argparse.Namespace) -> int:
         print("uv is required to update the installed DevMCP runtime", file=sys.stderr)
         return 1
 
+    if os.name == "nt":
+        if _running_from_uv_tool_environment(uv):
+            return _schedule_windows_source_update(
+                source, expected_sha, development_mode, uv
+            )
+
+    selected, config = _config()
+    previous_identity = _installed_runtime_identity(config)
+    previous_sha = (
+        str(previous_identity.get("installed_runtime_sha", "")).strip().lower()
+    )
+    try:
+        rollback_source = _prepare_update_rollback_source(
+            source, previous_sha, selected, git, uv
+        )
+    except ValueError as exc:
+        print(f"Unable to prepare DevMCP package rollback: {exc}", file=sys.stderr)
+        return 1
+    target_identity = {
+        "installed_runtime_sha": expected_sha,
+        "installed_runtime_branch": source_branch,
+        "installed_runtime_development_mode": development_mode,
+        "installed_runtime_installed_at": datetime.now(timezone.utc).isoformat(),
+        "installed_runtime_source_repo": source_repo,
+        "installed_runtime_dirty_build": False,
+    }
+    recovery = {
+        "version": 1,
+        "phase": "prepared",
+        "previous": previous_identity,
+        "target": target_identity,
+    }
+    try:
+        _write_update_recovery_journal(selected, recovery)
+    except OSError as exc:
+        print(
+            f"Unable to persist DevMCP update recovery journal: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if os.name == "nt":
+        stopped = _windows_service_action("stop")
+        if stopped != 0:
+            recovery["phase"] = "service_stop_failed"
+            try:
+                _write_update_recovery_journal(selected, recovery)
+            except OSError:
+                pass
+            return stopped
+
     install = subprocess.run(
         [uv, "tool", "install", "--force", str(source)],
         cwd=str(source),
@@ -1349,17 +1789,178 @@ def _service_update(args: argparse.Namespace) -> int:
         timeout=300,
     )
     if install.returncode != 0:
+        recovery["phase"] = "package_install_failed"
+        try:
+            _write_update_recovery_journal(selected, recovery)
+        except OSError:
+            pass
         sys.stderr.write(install.stdout)
         return install.returncode
 
-    selected, config = _config()
-    config["installed_runtime_sha"] = expected_sha
-    config["installed_runtime_branch"] = source_branch
-    config["installed_runtime_development_mode"] = development_mode
-    config["installed_runtime_installed_at"] = datetime.now(timezone.utc).isoformat()
-    config["installed_runtime_source_repo"] = source_repo
-    config["installed_runtime_dirty_build"] = False
-    save_config(config, selected)
+    def fail_after_install(phase: str, returncode: int) -> int:
+        recovery["phase"] = "rollback_started"
+        recovery["failed_phase"] = phase
+        try:
+            _write_update_recovery_journal(selected, recovery)
+        except OSError:
+            pass
+
+        try:
+            rollback_install = subprocess.run(
+                [uv, "tool", "install", "--force", str(rollback_source)],
+                cwd=str(rollback_source),
+                env=os.environ.copy(),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=300,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            recovery["phase"] = "rollback_package_install_failed"
+            recovery["rollback_error"] = type(exc).__name__
+            try:
+                _write_update_recovery_journal(selected, recovery)
+            except OSError:
+                pass
+            print(
+                "DevMCP rollback could not restore the previous package",
+                file=sys.stderr,
+            )
+            return 1
+        if rollback_install.returncode != 0:
+            recovery["phase"] = "rollback_package_install_failed"
+            try:
+                _write_update_recovery_journal(selected, recovery)
+            except OSError:
+                pass
+            sys.stderr.write(rollback_install.stdout)
+            print(
+                "DevMCP rollback could not restore the previous package",
+                file=sys.stderr,
+            )
+            return rollback_install.returncode
+
+        _restore_installed_runtime_identity(config, previous_identity)
+        try:
+            save_config(config, selected)
+        except OSError:
+            recovery["phase"] = "rollback_metadata_restore_failed"
+            try:
+                _write_update_recovery_journal(selected, recovery)
+            except OSError:
+                pass
+            print(
+                "DevMCP rollback restored package bytes but not installed-runtime metadata",
+                file=sys.stderr,
+            )
+            return 1
+
+        if os.name == "nt":
+            rollback_launcher = _uv_tool_launcher(uv, "devmcp")
+            if rollback_launcher is None:
+                recovery["phase"] = "rollback_launcher_missing"
+                try:
+                    _write_update_recovery_journal(selected, recovery)
+                except OSError:
+                    pass
+                print(
+                    "DevMCP rollback package did not restore its Windows launcher",
+                    file=sys.stderr,
+                )
+                return 1
+            rollback_service_prefix = [str(rollback_launcher)]
+        else:
+            rollback_python = Path(sys.executable)
+            if not rollback_python.is_file():
+                recovery["phase"] = "rollback_runtime_missing"
+                try:
+                    _write_update_recovery_journal(selected, recovery)
+                except OSError:
+                    pass
+                print(
+                    "DevMCP rollback package did not restore its Python runtime",
+                    file=sys.stderr,
+                )
+                return 1
+            rollback_service_prefix = [
+                str(rollback_python),
+                "-m",
+                "apps.devmcp.cli",
+            ]
+
+        for service_command in (("service", "install"), ("restart",)):
+            rollback_failure_phase = (
+                "rollback_service_install_failed"
+                if service_command == ("service", "install")
+                else "rollback_restart_failed"
+            )
+            try:
+                completed = subprocess.run(
+                    [*rollback_service_prefix, *service_command],
+                    env=os.environ.copy(),
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=240,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                recovery["phase"] = rollback_failure_phase
+                recovery["rollback_error"] = type(exc).__name__
+                try:
+                    _write_update_recovery_journal(selected, recovery)
+                except OSError:
+                    pass
+                print(
+                    "DevMCP rollback service recovery command could not complete",
+                    file=sys.stderr,
+                )
+                return 1
+            if completed.returncode != 0:
+                sys.stderr.write(completed.stdout)
+                recovery["phase"] = rollback_failure_phase
+                try:
+                    _write_update_recovery_journal(selected, recovery)
+                except OSError:
+                    pass
+                return completed.returncode
+
+        rollback_state = _mcp_runtime_state(config, selected)
+        rollback_sha = (
+            rollback_state.get("service", {}).get("installed_sha")
+            if isinstance(rollback_state, dict)
+            and isinstance(rollback_state.get("service"), dict)
+            else None
+        )
+        if rollback_sha != previous_sha:
+            recovery["phase"] = "rollback_verification_failed"
+            try:
+                _write_update_recovery_journal(selected, recovery)
+            except OSError:
+                pass
+            print(
+                "DevMCP rollback service did not report the previous runtime SHA",
+                file=sys.stderr,
+            )
+            return 1
+
+        recovery["phase"] = "rolled_back"
+        try:
+            _write_update_recovery_journal(selected, recovery)
+        except OSError as exc:
+            print(
+                f"DevMCP rollback succeeded, but its recovery journal could not be committed: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        return returncode
+
+    config.update(target_identity)
+    try:
+        save_config(config, selected)
+    except OSError as exc:
+        recovery["error"] = type(exc).__name__
+        print("Unable to persist DevMCP installed-runtime metadata", file=sys.stderr)
+        return fail_after_install("metadata_save_failed", 1)
 
     if os.name == "nt":
         refreshed_launcher = _uv_tool_launcher(uv, "devmcp")
@@ -1368,7 +1969,7 @@ def _service_update(args: argparse.Namespace) -> int:
                 "DevMCP tool installation did not create its Windows launcher",
                 file=sys.stderr,
             )
-            return 1
+            return fail_after_install("launcher_missing", 1)
         service_prefix = [str(refreshed_launcher)]
     else:
         refreshed_python = Path(sys.executable)
@@ -1377,20 +1978,33 @@ def _service_update(args: argparse.Namespace) -> int:
                 "DevMCP tool installation did not restore its Python runtime",
                 file=sys.stderr,
             )
-            return 1
+            return fail_after_install("runtime_missing", 1)
         service_prefix = [str(refreshed_python), "-m", "apps.devmcp.cli"]
     for service_command in (("service", "install"), ("restart",)):
-        completed = subprocess.run(
-            [*service_prefix, *service_command],
-            env=os.environ.copy(),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=120,
+        phase = (
+            "service_install_failed"
+            if service_command == ("service", "install")
+            else "restart_failed"
         )
+        try:
+            completed = subprocess.run(
+                [*service_prefix, *service_command],
+                env=os.environ.copy(),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=240,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            recovery["error"] = type(exc).__name__
+            print(
+                "DevMCP target service update command could not complete",
+                file=sys.stderr,
+            )
+            return fail_after_install(phase, 1)
         if completed.returncode != 0:
             sys.stderr.write(completed.stdout)
-            return completed.returncode
+            return fail_after_install(phase, completed.returncode)
     runtime_state = _mcp_runtime_state(config, selected)
     installed_sha = (
         runtime_state.get("service", {}).get("installed_sha")
@@ -1401,6 +2015,15 @@ def _service_update(args: argparse.Namespace) -> int:
     if installed_sha != expected_sha:
         print(
             "DevMCP service restarted but did not report the requested runtime SHA",
+            file=sys.stderr,
+        )
+        return fail_after_install("verification_failed", 1)
+    recovery["phase"] = "committed"
+    try:
+        _write_update_recovery_journal(selected, recovery)
+    except OSError as exc:
+        print(
+            f"DevMCP updated, but the recovery journal could not be committed: {exc}",
             file=sys.stderr,
         )
         return 1
@@ -1532,6 +2155,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("ui", help="start the loopback-only local admin UI")
     sub.add_parser("serve", help="start MCP from the persistent DevMCP configuration")
 
+    audit = sub.add_parser("audit", help="summarize the local non-secret audit log")
+    audit_sub = audit.add_subparsers(dest="audit_action", required=True)
+    audit_report = audit_sub.add_parser("report", help="summarize recent audit events")
+    audit_report.add_argument("--limit", type=int, default=100)
+
     config = sub.add_parser("config", help="inspect and edit non-secret configuration")
     config_sub = config.add_subparsers(dest="config_action", required=True)
     for name in ("show", "validate"):
@@ -1596,6 +2224,8 @@ def main(argv: list[str] | None = None) -> int:
         return _ui(args)
     if args.command == "serve":
         return _serve(args)
+    if args.command == "audit":
+        return _audit_command(args)
     if args.command == "config":
         return _config_command(args)
     if args.command == "auth":

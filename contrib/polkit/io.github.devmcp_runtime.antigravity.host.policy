@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>DevMCP Runtime</vendor>
+  <action id="io.github.devmcp_runtime.antigravity.host">
+    <description>Authorize one Antigravity host request</description>
+    <message>Allow Antigravity on this computer for $(project)? Scope: $(mode); request digest: $(prompt_sha256)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

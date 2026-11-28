@@ -178,7 +178,12 @@ def cleanup_managed_worktree(canonical_project: Path, worktree: Path) -> str:
     if path not in {record.path for record in registered_managed_worktrees(canonical)}:
         return "ignored_unregistered"
     git = shutil.which("git")
-    if git is None or not path.is_dir():
+    if git is None:
+        return "preserved_error"
+    try:
+        if not path.is_dir():
+            return "preserved_error"
+    except OSError:
         return "preserved_error"
     status = subprocess.run(
         [git, "-C", str(path), "status", "--porcelain", "--untracked-files=all"],

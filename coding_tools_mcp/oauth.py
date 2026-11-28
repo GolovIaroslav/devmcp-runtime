@@ -232,7 +232,10 @@ def create_access_token(config: OAuthConfig, server_url: str, *, client_id: str)
     )
 
 
-def validate_access_token(token: str, config: OAuthConfig, server_url: str) -> bool:
+def validated_access_token_client_id(
+    token: str, config: OAuthConfig, server_url: str
+) -> str | None:
+    """Return a verified OAuth client identity, never a caller-provided claim."""
     try:
         claims = jwt.decode(
             token,
@@ -242,9 +245,17 @@ def validate_access_token(token: str, config: OAuthConfig, server_url: str) -> b
             issuer=server_url,
         )
     except jwt.PyJWTError:
-        return False
+        return None
     client_id = claims.get("client_id")
-    return isinstance(client_id, str) and config.registry.get(client_id) is not None
+    return (
+        client_id
+        if isinstance(client_id, str) and config.registry.get(client_id) is not None
+        else None
+    )
+
+
+def validate_access_token(token: str, config: OAuthConfig, server_url: str) -> bool:
+    return validated_access_token_client_id(token, config, server_url) is not None
 
 
 def _secret_digest(secret: str) -> str:

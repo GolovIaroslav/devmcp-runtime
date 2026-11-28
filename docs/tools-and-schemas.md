@@ -9,6 +9,10 @@ are preferred. A breaking tool name, required-input, or annotation change must
 be documented as requiring a ChatGPT Developer Mode app **Refresh** while the
 app remains a draft.
 
+Optional `context_id` identifies the project session returned in runtime tool
+results; `task_scope_id` groups operations belonging to one client task. Refresh
+the ChatGPT app after description updates to load the current tool catalog.
+
 ## Fixed inventory
 
 The default catalog contains exactly 57 tools:
@@ -21,7 +25,7 @@ The default catalog contains exactly 57 tools:
 - `host_cli_probe`: Run bounded host-side `path`, `--version`, or `--help` discovery for an executable inside the selected project using a sanitized environment.
 - `service_restart`: Schedule a delayed restart of the DevMCP user services.
 - `service_update`: Update the installed DevMCP runtime from a clean pinned local source checkout; explicit development mode permits a clean feature branch.
-- `list_projects`: Discover Git repositories under operator-approved project roots.
+- `list_projects`: Discover Git projects; optional query, path, max_results and compact.
 - `select_project`: Select one writable repository for the current MCP session.
 - `current_project`: Show the repository selected for the current MCP session.
 - `local_state_snapshot`: Return project, branch, HEAD/upstream, dirty/staged paths, runtime SHA/version, and self-host state in one call.
@@ -117,12 +121,57 @@ starting a second installer. The updater records the installed SHA/branch in ope
 performs a user-level `uv tool install --force`, refreshes the user systemd units,
 and then performs the MCP-health-before-tunnel restart sequence.
 
+### Windows self-update lock regression
+
+Observed on Windows on 2026-09-08 with DevMCP installed as a `uv tool`: the MCP
+`serve` process, tunnel process, and delayed updater could all run from the same
+installed `Scripts` directory that `uv tool install --force` needed to replace.
+The install therefore failed before the old services were stopped.
+
+Exact observed error:
+
+```text
+error: failed to remove directory `C:\Users\mrgol\AppData\Roaming\uv\tools\devmcp-runtime\Scripts`: Отказано в доступе. (os error 5)
+```
+
+Minimal reproduction:
+
+1. On Windows, run DevMCP from a `uv tool` installation so the live MCP process
+   uses `...\uv\tools\devmcp-runtime\Scripts\python.exe`.
+2. Prepare a clean local `devmcp-runtime` checkout at a different HEAD.
+3. While the MCP service is still running, call `service_update` for that source
+   (for example `source_project="0:."` with `development_mode=true` on a clean
+   feature branch).
+4. The delayed updater invokes `uv tool install --force <source>` while the old
+   runtime still owns files under its installed `Scripts` directory; on the
+   observed system `uv` exits with the access-denied error above and the service
+   remains on the old SHA.
+
+The Windows update path now launches the delayed updater through `uv run` from
+the validated source checkout, outside the installed tool environment, and
+stops the identified DevMCP MCP/tunnel services before replacing the tool with
+`uv tool install --force`. The Linux systemd update path is unchanged. Do not
+kill unrelated child jobs to force an update.
+
 
 ## Project selection boundary
 
 Operator-configured `workspaces` are passed to the runtime as project discovery
 roots. `list_projects` recursively discovers Git repositories without following
-symlinks. A service-managed last-project file is read only as the initial default
+symlinks. The empty request retains the complete legacy discovery response.
+Optional `query` matches a case-insensitive literal substring of existing
+id/name/relative_path/path fields; `path` matches an exact canonical absolute
+path. Both selectors apply when supplied. Filter before `max_results` (1–100,
+default 50). `compact` retains id/name/relative_path/path, and opt-in responses
+report `total_matches` and `truncated`. Invalid selectors and types are rejected
+without widening discovery roots. If an explicitly requested local Git repository
+is absent from `list_projects`, inspect the non-secret operator `workspaces`
+configuration instead of treating `select_project` `NOT_FOUND` as proof that the repository is
+unsupported. Preserve existing roots, add only the requested repository root,
+validate the configuration, restart DevMCP with `service_restart`, rerun
+`list_projects`, and select by the returned id, name, or `relative_path`. Do not
+widen discovery to a drive root or broad ancestor solely to make a repository
+visible. A service-managed last-project file is read only as the initial default
 for a new Runtime. Streamable HTTP `select_project` does not rewrite that global
 file. Instead, each HTTP client lifecycle receives an opaque logical
 `context_id`; selected project and default cwd are stored in the server-owned
@@ -163,6 +212,18 @@ The internal execution model is `PLAN` and `BUILD`. PLAN is read-only. BUILD is 
 `permission_mode=safe|trusted|dangerous` is only an ingress compatibility adapter: `safe -> plan`, while `trusted` and `dangerous -> build`. There is no per-command ApprovalEngine, capability lease, network-target gate, or command deny-list evaluation in BUILD. High-level Git tools remain scoped to the selected repository and keep their correctness checks (explicit paths, branch/ref validation, CAS/state-drift checks, and force-push prohibition).
 
 ## Bounded Antigravity delegation
+
+**Host delegation is fail-closed (SOURCE_ONLY candidate).** An explicit
+`delegate_mode=host`, including `guidance_step` and `guidance_session`,
+is not owner authorization. This source retains the original host/guided UI
+implementation, but denies every production host request before AGY preflight
+or launch because the existing per-command approval/grant system was retired.
+OAuth client authentication, tool arguments, environment variables, and repo
+text are not independent owner consent. **Next action:** integrate an
+owner-authenticated, exact-invocation, single-use approval decision into
+`Runtime._antigravity_host_owner_authorized`, bound to project, prompt, mode,
+guidance flags and request principal. Until reviewed, do not enable host mode
+through a blanket flag or token; `isolated` remains available.
 
 `antigravity_delegate` is a specialized fallback with its own worktree and validation constraints. It does not use the retired per-command capability/approval layer. The tool runs the host `agy` binary in a temporary
 detached Git worktree at the selected project's current HEAD, not in the
@@ -269,6 +330,17 @@ Shell syntax such as `$()`, pipes, redirection, heredocs, `&&`, and inline scrip
 
 Both `exec_command` and `exec_argv` default to non-transactional direct execution in BUILD. `transaction_mode: "apply"` remains an explicit compatibility path that creates a bounded snapshot, checks authoritative baselines, and applies a staged delta. Concurrent edits produce `TRANSACTION_CONFLICT`; no path uses `git reset --hard` or erases pre-existing dirty WIP.
 
+`exec_argv` also accepts an optional `operation_key` when the caller supplies
+an explicit existing `context_id`. While the admitted process is still
+running, retrying the same key with the same effect arguments joins the existing
+job and returns its `session_id` instead of spawning a duplicate. Conflicting
+reuse is rejected. If the protected job reaches a terminal state while it is
+still retained, the same-key retry finalizes or replays that terminal response
+without another spawn, including after an earlier caller-visible `running`
+response. Unavailable or unprovable outcomes fail closed. The initial guarantee
+is process-lifetime only; it is not durable exactly-once execution across server
+restart.
+
 The normal BUILD path is a direct subprocess of the current OS user. It does not layer bwrap, Landlock, a repository snapshot, or a specialized executor on ordinary development commands. Self-host identity is exposed through `local_state_snapshot`, `server_info`, and `service_status`.
 
 `exec_command` and `write_stdin` default `yield_time_ms` to `10000` and honor
@@ -277,8 +349,11 @@ return `status: "success"` for exit code 0 or `status: "failed"` for non-zero
 exit. `command_success` is explicit (`true`/`false`, or `null` while running), so
 `ok: true` cannot be mistaken for a passing check. A still-running HTTP command
 returns an opaque `job_...` handle and a machine-readable `next_action` for
-`write_stdin` with empty `chars`; the action includes its owning `context_id` so
-it remains usable after a connector creates a fresh MCP transport session.
+`job_status`; the action includes its owning `context_id` so it remains usable
+after a connector creates a fresh MCP transport session. For a terminal poll,
+include `include_output=true` to receive a bounded `preview`; retained full
+output remains available through `job_output`/`read_output` and the preview does
+not consume it. Use `write_stdin` for interactive sessions.
 
 Only truncated terminal output returns a `read_output` next action by default.
 `output_ref` values are `session:<id>:stdout` or `session:<id>:stderr`; offsets
@@ -287,6 +362,16 @@ owner-context checked across `job_status`, `job_output`, `job_input`,
 `job_cancel`, `write_stdin`, `read_output`, and `kill_session`. Runtime limits
 bound active commands, retained completed jobs/sessions, per-session output,
 total output, and retention time.
+
+`read_output` also accepts an optional bounded case-sensitive literal
+`query` over one retained stream. Query mode searches only the bytes still in
+that stream's rolling buffer and returns bounded excerpts with absolute byte
+offsets. `max_matches` is bounded to 1-100 (default 20),
+`context_bytes` to 0-1024 (default 64), and query length to 256 characters.
+The result reports retained-start/dropped-byte facts and
+`history_dropped=true` when older output is unavailable, so a zero-match
+result is not presented as proof about dropped history. No regex, cross-job
+search, persistent index, transcript history, or new MCP tool is introduced.
 
 Repository snapshots are not part of normal BUILD execution. They exist only for the explicit transactional compatibility path; completion, failure, timeout, cancellation, and runtime shutdown still clean owned snapshots safely.
 

@@ -1460,14 +1460,23 @@ Maven home: /usr/share/maven
 
     def test_exec_running_model_text_names_the_poll_call(self) -> None:
         with TemporaryDirectory() as tmp:
-            result = Runtime(Path(tmp), permission_mode="trusted").call_tool(
-                "exec_command",
-                {"cmd": "sleep 1", "timeout_ms": 10000, "yield_time_ms": 0},
-            )
-            model_text = self.agent_text(result)
-            self.assertIn("Status: running", model_text)
-            self.assertIn('job_status(session_id="', model_text)
-            self.assertIn("wait_ms=60000", model_text)
+            runtime = Runtime(Path(tmp), permission_mode="trusted")
+            try:
+                result = runtime.call_tool(
+                    "exec_command",
+                    {"cmd": "sleep 1", "timeout_ms": 10000, "yield_time_ms": 0},
+                )
+                model_text = self.agent_text(result)
+                self.assertIn("Status: running", model_text)
+                self.assertIn('job_status(session_id="', model_text)
+                self.assertIn("wait_ms=60000", model_text)
+                self.assertTrue(
+                    result["structuredContent"]["next_action"]["arguments"][
+                        "include_output"
+                    ]
+                )
+            finally:
+                runtime.close()
 
     def test_read_file_truncation_is_visible_with_continuation(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -1996,6 +2005,57 @@ Maven home: /usr/share/maven
             finally:
                 runtime.close()
 
+    def test_job_status_preview_does_not_consume_full_output(self) -> None:
+        with TemporaryDirectory() as tmp:
+            runtime = Runtime(
+                Path(tmp), permission_mode="trusted", sandbox_backend="unsafe"
+            )
+            try:
+                started = runtime.exec_argv(
+                    {
+                        "argv": [
+                            sys.executable,
+                            "-c",
+                            (
+                                "import sys,time; print('stdout-line' + 'x' * 200, flush=True); "
+                                "print('stderr-line', file=sys.stderr, flush=True); "
+                                "time.sleep(0.15)"
+                            ),
+                        ],
+                        "yield_time_ms": 0,
+                        "timeout_ms": 2_000,
+                    }
+                )
+                status_result = runtime.call_tool(
+                    "job_status",
+                    {
+                        "session_id": started["session_id"],
+                        "wait_ms": 2_000,
+                        "include_output": True,
+                        "preview_bytes": 128,
+                    },
+                )
+                status = status_result["structuredContent"]
+                self.assertEqual(status["status"], "success", status)
+                self.assertEqual(status["exit_code"], 0)
+                self.assertIn("stdout-line", status["preview"])
+                self.assertIn("stderr-line", status["preview"])
+                self.assertIn("stdout-line", status_result["content"][0]["text"])
+                self.assertLessEqual(len(status["preview"].encode()), 128)
+                self.assertTrue(status["preview_truncated"])
+                self.assertTrue(status["full_output_available"])
+                self.assertNotIn("stdout", status)
+                self.assertNotIn("stderr", status)
+
+                stdout = runtime.job_output({"session_id": started["session_id"]})
+                stderr = runtime.read_output(
+                    {"output_ref": status["output_refs"]["stderr"]}
+                )
+                self.assertIn("stdout-line", stdout["content"])
+                self.assertIn("stderr-line", stderr["content"])
+            finally:
+                runtime.close()
+
     def test_http_write_stdin_caps_wait_without_breaking_input(self) -> None:
         with TemporaryDirectory() as tmp:
             runtime = Runtime(Path(tmp), permission_mode="trusted", transport="http")
@@ -2028,12 +2088,16 @@ Maven home: /usr/share/maven
                 runtime.close()
 
     def test_job_status_schema_bounds_wait(self) -> None:
-        wait_schema = server_module.input_schemas()["job_status"]["properties"][
-            "wait_ms"
-        ]
+        schema = server_module.input_schemas()["job_status"]["properties"]
+        wait_schema = schema["wait_ms"]
         self.assertEqual(wait_schema["minimum"], 0)
         self.assertEqual(wait_schema["maximum"], 60000)
         self.assertEqual(wait_schema["default"], 0)
+        self.assertEqual(schema["include_output"]["default"], False)
+        self.assertEqual(
+            schema["preview_bytes"]["maximum"],
+            server_module.JOB_STATUS_PREVIEW_MAX_BYTES,
+        )
 
     def test_job_status_wait_limit_caps_only_windows_http(self) -> None:
         self.assertEqual(
@@ -2150,6 +2214,85 @@ Maven home: /usr/share/maven
                 self.assertEqual(snapshot.get("stdout"), "cdef")
                 self.assertEqual(snapshot.get("stdout_omitted_bytes"), 2)
                 self.assertIs(snapshot.get("truncated"), True)
+
+    def test_read_output_literal_query_searches_one_retained_stream(self) -> None:
+        with TemporaryDirectory() as tmp:
+            runtime = Runtime(Path(tmp), permission_mode="trusted")
+            with subprocess.Popen(
+                [sys.executable, "-c", ""],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as process:
+                session = server_module.ExecSession(
+                    session_id="manual-search", process=process, buffer_limit=128
+                )
+                session.append_stdout(b"alpha marker omega marker tail")
+                session.append_stderr(b"stderr marker should stay isolated")
+                runtime._remember_output_session(session)
+
+                result = runtime.read_output(
+                    {
+                        "output_ref": "session:manual-search:stdout",
+                        "query": "marker",
+                        "max_matches": 1,
+                        "context_bytes": 6,
+                    }
+                )
+
+                self.assertEqual(result.get("stream"), "stdout")
+                self.assertEqual(result.get("match_count"), 1)
+                self.assertIs(result.get("matches_truncated"), True)
+                self.assertIs(result.get("history_dropped"), False)
+                self.assertEqual(
+                    result.get("matches"),
+                    [
+                        {
+                            "offset": 6,
+                            "excerpt_start_offset": 0,
+                            "excerpt": "alpha marker omega",
+                        }
+                    ],
+                )
+                self.assertNotIn("stderr", str(result.get("matches")))
+
+    def test_read_output_literal_query_reports_dropped_history_without_changing_paging(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            runtime = Runtime(Path(tmp), permission_mode="trusted")
+            with subprocess.Popen(
+                [sys.executable, "-c", ""],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as process:
+                session = server_module.ExecSession(
+                    session_id="manual-search-drop", process=process, buffer_limit=8
+                )
+                session.append_stdout(b"old-marker-new-tail")
+                runtime._remember_output_session(session)
+
+                search = runtime.read_output(
+                    {
+                        "output_ref": "session:manual-search-drop:stdout",
+                        "query": "old-marker",
+                    }
+                )
+                page = runtime.read_output(
+                    {
+                        "output_ref": "session:manual-search-drop:stdout",
+                        "offset": 0,
+                        "limit": 8,
+                    }
+                )
+
+                self.assertEqual(search.get("matches"), [])
+                self.assertEqual(search.get("match_count"), 0)
+                self.assertIs(search.get("history_dropped"), True)
+                self.assertGreater(search.get("retained_start_offset", 0), 0)
+                self.assertIn("dropped", " ".join(search.get("warnings", [])))
+                self.assertNotIn("matches", page)
+                self.assertNotIn("history_dropped", page)
+                self.assertEqual(page.get("content"), "new-tail")
 
     def test_default_cwd_and_git_convenience_tools(self) -> None:
         if server_module.shutil.which("git") is None:
@@ -2491,7 +2634,7 @@ Maven home: /usr/share/maven
                 first.continuation_checkpoint(
                     {
                         "action": "write",
-                        "logical_task": "example-app-u7.18",
+                        "logical_task": "example-task-7",
                         "payload": {
                             "active_slice": "u7_18_review_queue_and_scheduler",
                             "branch": "feat/u7-18-review-queue-and-scheduler",
@@ -2509,19 +2652,19 @@ Maven home: /usr/share/maven
                 first.close()
                 second = Runtime(project_a)
                 loaded = second.continuation_checkpoint(
-                    {"action": "read", "logical_task": "example-app-u7.18"}
+                    {"action": "read", "logical_task": "example-task-7"}
                 )["checkpoint"]
                 self.assertEqual(loaded["version"], 2)
                 self.assertEqual(loaded["payload"]["head"], "abc123")
                 second.continuation_checkpoint(
                     {
                         "action": "write",
-                        "logical_task": "example-app-u7.18",
+                        "logical_task": "example-task-7",
                         "payload": {"head": "def456", "next_action": "merge PR"},
                     }
                 )
                 replaced = second.continuation_checkpoint(
-                    {"action": "read", "logical_task": "example-app-u7.18"}
+                    {"action": "read", "logical_task": "example-task-7"}
                 )["checkpoint"]
                 self.assertEqual(
                     replaced["payload"], {"head": "def456", "next_action": "merge PR"}
@@ -2529,14 +2672,14 @@ Maven home: /usr/share/maven
                 other = Runtime(project_b)
                 self.assertIsNone(
                     other.continuation_checkpoint(
-                        {"action": "read", "logical_task": "example-app-u7.18"}
+                        {"action": "read", "logical_task": "example-task-7"}
                     )["checkpoint"]
                 )
                 with self.assertRaises(ToolFailure):
                     second.continuation_checkpoint(
                         {
                             "action": "write",
-                            "logical_task": "example-app-u7.18",
+                            "logical_task": "example-task-7",
                             "payload": {"api_token": "do-not-store"},
                         }
                     )
@@ -2544,7 +2687,7 @@ Maven home: /usr/share/maven
                     second.continuation_checkpoint(
                         {
                             "action": "write",
-                            "logical_task": "example-app-u7.18",
+                            "logical_task": "example-task-7",
                             "payload": {
                                 "next_action": "retry with Bearer abcdefghijklmnop"
                             },
@@ -2554,13 +2697,13 @@ Maven home: /usr/share/maven
                     second.continuation_checkpoint(
                         {
                             "action": "write",
-                            "logical_task": "example-app-u7.18",
+                            "logical_task": "example-task-7",
                             "payload": {"next_action": "x" * 5000},
                         }
                     )
                 self.assertTrue(
                     second.continuation_checkpoint(
-                        {"action": "clear", "logical_task": "example-app-u7.18"}
+                        {"action": "clear", "logical_task": "example-task-7"}
                     )["cleared"]
                 )
                 second.close()
@@ -2748,6 +2891,393 @@ Maven home: /usr/share/maven
             self.assertFalse(marker.exists())
 
     @unittest.skipIf(os.name == "nt", "fake executable fixture uses a POSIX shebang")
+    @patch.object(
+        Runtime, "_antigravity_host_owner_authorized", new=lambda self, **kwargs: True
+    )
+    def test_antigravity_host_runs_in_dirty_real_project(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "wip.txt").write_text("WIP")
+            fake = Path(tmp) / "agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib,sys\n"
+                "if '--version' in sys.argv: print('1.4.5')\n"
+                "elif '--help' in sys.argv: print('--new-project --dangerously-skip-permissions --mode --print --output-format')\n"
+                "else:\n"
+                " assert '--sandbox' not in sys.argv\n"
+                " assert '--dangerously-skip-permissions' in sys.argv\n"
+                " assert pathlib.Path('wip.txt').read_text() == 'WIP'\n"
+                " pathlib.Path('host-result.txt').write_text('yes')\n"
+                ' print(\'{"status":"SUCCESS"}\')\n'
+            )
+            fake.chmod(0o700)
+            runtime = Runtime(repo)
+            try:
+                with patch.object(
+                    runtime, "_antigravity_binary", return_value=str(fake)
+                ):
+                    result = runtime.antigravity_delegate(
+                        {"prompt": "Inspect WIP.", "delegate_mode": "host"}
+                    )
+                self.assertTrue(result["task_ok"])
+                self.assertEqual(result["execution_mode"], "host")
+                self.assertFalse(result["isolated_worktree"])
+                self.assertEqual((repo / "host-result.txt").read_text(), "yes")
+            finally:
+                runtime.close()
+
+    @patch.object(
+        Runtime, "_antigravity_host_owner_authorized", new=lambda self, **kwargs: True
+    )
+    def test_antigravity_guide_uses_host_low_model_and_rejects_no_overlay(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            guide_dir = Path(tmp) / "guide"
+            guide_dir.mkdir()
+            fake = Path(tmp) / "agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,os,pathlib,sys,time\n"
+                "if '--version' in sys.argv: print('1.4.7')\n"
+                "elif '--help' in sys.argv: print('--new-project --dangerously-skip-permissions --mode --print --output-format --model --effort')\n"
+                "else:\n"
+                " assert '--sandbox' not in sys.argv\n"
+                " assert '--mode' in sys.argv and sys.argv[sys.argv.index('--mode')+1]=='accept-edits'\n"
+                " assert 'gemini-3.8-flash-low' in sys.argv\n"
+                " assert pathlib.Path.cwd().name=='guide'\n"
+                " assert os.environ['DEVMCP_AGY_GUIDE_RUN_DIR']\n"
+                " time.sleep(0.8)\n"
+                " print(json.dumps({'status':'SUCCESS'}))\n",
+            )
+            fake.chmod(0o700)
+            runtime = Runtime(repo)
+            try:
+                with patch.object(
+                    runtime, "_antigravity_binary", return_value=str(fake)
+                ):
+                    with patch(
+                        "coding_tools_mcp.antigravity_guidance.prepare_workspace",
+                        return_value=guide_dir,
+                    ):
+                        result = runtime.antigravity_delegate(
+                            {
+                                "prompt": "Найди кнопку",
+                                "mode": "verify",
+                                "guidance_step": True,
+                                "delegate_mode": "host",
+                                "timeout_seconds": 10,
+                            }
+                        )
+                self.assertTrue(result["guidance_step"])
+                self.assertEqual(result["delegate_mode"], "host")
+                self.assertEqual(result["delegated_workspace"], str(guide_dir))
+                final = runtime.job_status(
+                    {
+                        "session_id": result["session_id"],
+                        "wait_ms": 5000,
+                    }
+                )
+                self.assertEqual(final["status"], "failed", final)
+                self.assertTrue(final["command_success"])
+                self.assertFalse(final["task_ok"])
+                self.assertEqual(final["guidance_evidence"], {})
+            finally:
+                runtime.close()
+
+    @patch.object(
+        Runtime, "_antigravity_host_owner_authorized", new=lambda self, **kwargs: True
+    )
+    def test_antigravity_guided_session_single_job_verified_and_cleanup(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            guide_dir = root / "guide"
+            guide_dir.mkdir()
+            recorded_dir = root / "run_path.txt"
+            fake = root / "agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,os,pathlib,sys,time\n"
+                "if '--version' in sys.argv: print('1.4.7')\n"
+                "elif '--help' in sys.argv: print('--new-project --dangerously-skip-permissions --mode --print --output-format --model --effort')\n"
+                "else:\n"
+                " assert '--model' in sys.argv and sys.argv[sys.argv.index('--model')+1] == 'gemini-3.8-flash-low'\n"
+                " assert os.environ['DEVMCP_AGY_GUIDE_SESSION'] == '1'\n"
+                " assert pathlib.Path.cwd().name == 'guide'\n"
+                " assert 'Обновить DevMCP' in sys.argv[sys.argv.index('-p') + 1]\n"
+                " folder = pathlib.Path(os.environ['DEVMCP_AGY_GUIDE_RUN_DIR'])\n"
+                f" pathlib.Path({str(recorded_dir)!r}).write_text(str(folder))\n"
+                " (folder / 'before.png').write_bytes(b'secret screenshot')\n"
+                " (folder / 'overlay.png').write_bytes(b'arrow screenshot')\n"
+                " (folder / 'evidence.json').write_text(json.dumps({'count':2,'visual_confirmed':True,'arrow_visible':True,'text_visible':True}))\n"
+                " (folder / 'state.json').write_text(json.dumps({'steps':3,'transitions':3}))\n"
+                " (folder / 'finished.json').write_text(json.dumps({'agent_confirmed':True}))\n"
+                " time.sleep(0.4)\n"
+                " print(json.dumps({'status':'SUCCESS','response':'DONE_VERIFIED'}))\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            runtime = Runtime(repo)
+            try:
+                with (
+                    patch.object(
+                        runtime, "_antigravity_binary", return_value=str(fake)
+                    ),
+                    patch(
+                        "coding_tools_mcp.antigravity_guidance.prepare_workspace",
+                        return_value=guide_dir,
+                    ),
+                ):
+                    result = runtime.antigravity_delegate(
+                        {
+                            "prompt": "Обновить DevMCP",
+                            "mode": "verify",
+                            "guidance_session": True,
+                            "delegate_mode": "host",
+                            "timeout_seconds": 10,
+                        }
+                    )
+                self.assertTrue(result["guidance_session"])
+                self.assertFalse(result["guidance_step"])
+                self.assertIsNone(result["guidance_run_dir"])
+                terminal = runtime.job_status(
+                    {
+                        "session_id": result["session_id"],
+                        "wait_ms": 5000,
+                    }
+                )
+                self.assertEqual(terminal["status"], "success", terminal)
+                self.assertTrue(terminal["task_ok"])
+                evidence = terminal["guidance_evidence"]
+                self.assertTrue(evidence["visual_confirmed"])
+                self.assertEqual(evidence["steps"], 3)
+                self.assertEqual(evidence["transitions"], 3)
+                self.assertFalse(evidence["images_retained"])
+                self.assertFalse(Path(recorded_dir.read_text()).exists())
+            finally:
+                runtime.close()
+
+    @patch.object(
+        Runtime, "_antigravity_host_owner_authorized", new=lambda self, **kwargs: True
+    )
+    def test_antigravity_guided_session_cannot_succeed_without_finish(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            guide_dir = root / "guide"
+            guide_dir.mkdir()
+            fake = root / "agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,os,pathlib,sys,time\n"
+                "if '--version' in sys.argv: print('1.4.7')\n"
+                "elif '--help' in sys.argv: print('--new-project --dangerously-skip-permissions --mode --print --output-format')\n"
+                "else:\n"
+                " folder = pathlib.Path(os.environ['DEVMCP_AGY_GUIDE_RUN_DIR'])\n"
+                " (folder / 'evidence.json').write_text(json.dumps({'count':2,'visual_confirmed':True,'arrow_visible':True,'text_visible':True}))\n"
+                " (folder / 'state.json').write_text(json.dumps({'steps':1,'transitions':1}))\n"
+                " time.sleep(0.4)\n"
+                " print(json.dumps({'status':'SUCCESS'}))\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            runtime = Runtime(repo)
+            try:
+                with (
+                    patch.object(
+                        runtime, "_antigravity_binary", return_value=str(fake)
+                    ),
+                    patch(
+                        "coding_tools_mcp.antigravity_guidance.prepare_workspace",
+                        return_value=guide_dir,
+                    ),
+                ):
+                    result = runtime.antigravity_delegate(
+                        {
+                            "prompt": "Guide all screens",
+                            "mode": "verify",
+                            "guidance_session": True,
+                            "delegate_mode": "host",
+                            "timeout_seconds": 10,
+                        }
+                    )
+                terminal = runtime.job_status(
+                    {
+                        "session_id": result["session_id"],
+                        "wait_ms": 5000,
+                    }
+                )
+                self.assertEqual(terminal["status"], "failed", terminal)
+                self.assertTrue(terminal["command_success"])
+                self.assertFalse(terminal["task_ok"])
+            finally:
+                runtime.close()
+
+    @patch.object(
+        Runtime, "_antigravity_host_owner_authorized", new=lambda self, **kwargs: True
+    )
+    def test_antigravity_session_timeout_deletes_screenshots(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            guide_dir = root / "guide"
+            guide_dir.mkdir()
+            recorded_dir = root / "run_path.txt"
+            fake = root / "agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os,pathlib,sys,time\n"
+                "if '--version' in sys.argv: print('1.4.7')\n"
+                "elif '--help' in sys.argv: print('--new-project --dangerously-skip-permissions --mode --print --output-format')\n"
+                "else:\n"
+                " folder = pathlib.Path(os.environ['DEVMCP_AGY_GUIDE_RUN_DIR'])\n"
+                f" pathlib.Path({str(recorded_dir)!r}).write_text(str(folder))\n"
+                " (folder / 'before.png').write_bytes(b'sensitive desktop image')\n"
+                " time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            runtime = Runtime(repo)
+            try:
+                with (
+                    patch.object(
+                        runtime, "_antigravity_binary", return_value=str(fake)
+                    ),
+                    patch(
+                        "coding_tools_mcp.antigravity_guidance.prepare_workspace",
+                        return_value=guide_dir,
+                    ),
+                ):
+                    result = runtime.antigravity_delegate(
+                        {
+                            "prompt": "Show safe pointers",
+                            "mode": "verify",
+                            "guidance_session": True,
+                            "delegate_mode": "host",
+                            "timeout_seconds": 1,
+                        }
+                    )
+                terminal = runtime.job_status(
+                    {
+                        "session_id": result["session_id"],
+                        "wait_ms": 4000,
+                    }
+                )
+                self.assertEqual(terminal["status"], "failed", terminal)
+                self.assertFalse(terminal["task_ok"])
+                self.assertTrue(recorded_dir.is_file())
+                self.assertFalse(Path(recorded_dir.read_text()).exists())
+            finally:
+                runtime.close()
+
+    @patch.object(
+        Runtime, "_antigravity_host_owner_authorized", new=lambda self, **kwargs: True
+    )
+    def test_antigravity_host_long_task_returns_pollable_job(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "wip.txt").write_text("untouched")
+            fake = Path(tmp) / "agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib,sys,time\n"
+                "if '--version' in sys.argv: print('1.4.5')\n"
+                "elif '--help' in sys.argv: print('--new-project --dangerously-skip-permissions --mode --print --output-format')\n"
+                "else:\n"
+                " assert '--sandbox' not in sys.argv\n"
+                " time.sleep(2)\n"
+                " pathlib.Path('job-result.txt').write_text('done')\n"
+                ' print(\'{"status":"SUCCESS"}\')\n'
+            )
+            fake.chmod(0o700)
+            runtime = Runtime(repo)
+            try:
+                with patch.object(
+                    runtime, "_antigravity_binary", return_value=str(fake)
+                ):
+                    result = runtime.antigravity_delegate(
+                        {
+                            "prompt": "Make marker.",
+                            "delegate_mode": "host",
+                            "timeout_seconds": 10,
+                        }
+                    )
+                self.assertEqual(result["status"], "running")
+                self.assertTrue(
+                    result["session_id"].startswith("job_") or result["session_id"]
+                )
+                self.assertEqual(result["next_action"]["tool"], "job_status")
+                final = runtime.job_status(
+                    {"session_id": result["session_id"], "wait_ms": 6000}
+                )
+                self.assertEqual(final["status"], "success", final)
+                self.assertTrue(final["task_ok"], final)
+                self.assertEqual(final["agent_status"], "SUCCESS")
+                self.assertEqual((repo / "job-result.txt").read_text(), "done")
+                self.assertEqual((repo / "wip.txt").read_text(), "untouched")
+            finally:
+                runtime.close()
+
+    @patch.object(
+        Runtime, "_antigravity_host_owner_authorized", new=lambda self, **kwargs: True
+    )
+    def test_antigravity_host_job_reports_agent_error_and_timeout(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            fake = Path(tmp) / "agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys,time\n"
+                "if '--version' in sys.argv: print('1.4.5')\n"
+                "elif '--help' in sys.argv: print('--new-project --dangerously-skip-permissions --mode --print')\n"
+                "elif sys.argv[-1].endswith('hang'): time.sleep(9)\n"
+                "else:\n"
+                " time.sleep(2)\n"
+                ' print(\'{"status":"ERROR"}\')\n'
+            )
+            fake.chmod(0o700)
+            runtime = Runtime(repo)
+            try:
+                with patch.object(
+                    runtime, "_antigravity_binary", return_value=str(fake)
+                ):
+                    failed = runtime.antigravity_delegate(
+                        {
+                            "prompt": "Return ERROR",
+                            "delegate_mode": "host",
+                            "timeout_seconds": 10,
+                        }
+                    )
+                    hanging = runtime.antigravity_delegate(
+                        {
+                            "prompt": "hang",
+                            "delegate_mode": "host",
+                            "timeout_seconds": 1,
+                        }
+                    )
+                reported = runtime.job_status(
+                    {"session_id": failed["session_id"], "wait_ms": 6000}
+                )
+                self.assertEqual(reported.get("agent_status"), "ERROR", reported)
+                self.assertEqual(reported["status"], "failed")
+                self.assertTrue(reported["command_success"])
+                self.assertFalse(reported["task_ok"])
+                expired = runtime.job_status(
+                    {"session_id": hanging["session_id"], "wait_ms": 5000}
+                )
+                self.assertFalse(expired["task_ok"])
+                self.assertTrue(expired["timed_out"])
+            finally:
+                runtime.close()
+
     def test_antigravity_delegate_select_project_a_writes_only_a(self) -> None:
         preflight_error = git_fixture_preflight_error()
         if preflight_error is not None:
@@ -2781,7 +3311,9 @@ Maven home: /usr/share/maven
                 with patch.object(
                     runtime, "_antigravity_binary", return_value=str(fake)
                 ):
-                    result = runtime.antigravity_delegate({"prompt": "Write marker."})
+                    result = runtime.antigravity_delegate(
+                        {"delegate_mode": "isolated", "prompt": "Write marker."}
+                    )
                 self.assertTrue(result["task_ok"])
                 self.assertEqual((repo_a / "delegated.txt").read_text(), "a-only\n")
                 self.assertFalse((repo_b / "delegated.txt").exists())
@@ -2822,7 +3354,9 @@ Maven home: /usr/share/maven
                 with patch.object(
                     runtime, "_antigravity_binary", return_value=str(fake)
                 ):
-                    runtime.antigravity_delegate({"prompt": "Write marker."})
+                    runtime.antigravity_delegate(
+                        {"delegate_mode": "isolated", "prompt": "Write marker."}
+                    )
                 self.assertFalse((repo_a / "delegated.txt").exists())
                 self.assertEqual((repo_b / "delegated.txt").read_text(), "b-only\n")
             finally:
@@ -2874,7 +3408,9 @@ Maven home: /usr/share/maven
                 with patch.object(
                     session_a, "_antigravity_binary", return_value=str(fake)
                 ):
-                    session_a.antigravity_delegate({"prompt": "Write marker."})
+                    session_a.antigravity_delegate(
+                        {"delegate_mode": "isolated", "prompt": "Write marker."}
+                    )
                 self.assertEqual((repo_a / "delegated.txt").read_text(), "session-a\n")
                 self.assertFalse((repo_b / "delegated.txt").exists())
             finally:
@@ -2906,6 +3442,26 @@ Maven home: /usr/share/maven
             self.assertIn("DEVMCP_AGY_CWD_MISMATCH", result.stderr)
             self.assertFalse(marker.exists())
 
+    def test_antigravity_cwd_guard_preserves_multiword_arguments(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            capture = root / "capture.txt"
+            child = [
+                sys.executable,
+                "-c",
+                "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text(sys.argv[2], encoding='utf-8')",
+                str(capture),
+                "two words stay one argument",
+            ]
+            guarded = Runtime._antigravity_guarded_argv(child, root)
+            result = processes_module.run_bounded_process(
+                guarded, cwd=str(root), timeout=5
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                capture.read_text(encoding="utf-8"), "two words stay one argument"
+            )
+
     def test_antigravity_env_replaces_stale_workspace_and_state_hints(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2918,6 +3474,7 @@ Maven home: /usr/share/maven
                     {
                         "PATH": os.environ.get("PATH", os.defpath),
                         "HOME": str(root / "home"),
+                        "USERPROFILE": str(root / "profile"),
                         "PWD": "/home/user/Documents/projects/example-app",
                         "OLDPWD": "/home/user/Documents/projects/example-app-old",
                         "XDG_CONFIG_HOME": str(root / "config"),
@@ -2931,6 +3488,8 @@ Maven home: /usr/share/maven
                 self.assertEqual(env["PWD"], str(repo.resolve()))
                 self.assertEqual(env["OLDPWD"], str(repo.resolve()))
                 self.assertEqual(env["HOME"], str(root / "home"))
+                if os.name == "nt":
+                    self.assertEqual(env["USERPROFILE"], str(root / "profile"))
                 self.assertEqual(env["XDG_CONFIG_HOME"], str(root / "config"))
                 self.assertNotEqual(env["XDG_CACHE_HOME"], str(root / "ambient-cache"))
                 self.assertNotEqual(env["XDG_STATE_HOME"], str(root / "ambient-state"))
@@ -2978,7 +3537,9 @@ Maven home: /usr/share/maven
                 with patch.object(
                     runtime, "_antigravity_binary", return_value=str(fake)
                 ):
-                    runtime.antigravity_delegate({"prompt": "Write marker."})
+                    runtime.antigravity_delegate(
+                        {"delegate_mode": "isolated", "prompt": "Write marker."}
+                    )
                 self.assertEqual((repo_b / "delegated.txt").read_text(), "clean-b\n")
             finally:
                 runtime.close()
@@ -3002,7 +3563,9 @@ Maven home: /usr/share/maven
                 runtime.select_project({"project": "b"})
                 with patch.object(runtime, "_antigravity_binary") as binary:
                     with self.assertRaises(ToolFailure) as blocked:
-                        runtime.antigravity_delegate({"prompt": "Must not start."})
+                        runtime.antigravity_delegate(
+                            {"delegate_mode": "isolated", "prompt": "Must not start."}
+                        )
                 self.assertEqual(blocked.exception.code, "INVALID_STATE")
                 binary.assert_not_called()
             finally:
@@ -3038,7 +3601,8 @@ Maven home: /usr/share/maven
                     runtime, "_antigravity_binary", return_value=str(fake)
                 ):
                     result = runtime.call_tool(
-                        "antigravity_delegate", {"prompt": "Report failure."}
+                        "antigravity_delegate",
+                        {"delegate_mode": "isolated", "prompt": "Report failure."},
                     )
                 self.assertTrue(result["isError"])
                 structured = result["structuredContent"]
@@ -3081,7 +3645,9 @@ Maven home: /usr/share/maven
                     runtime, "_antigravity_binary", return_value=str(fake)
                 ):
                     with self.assertRaises(ToolFailure) as blocked:
-                        runtime.antigravity_delegate({"prompt": "Try to escape."})
+                        runtime.antigravity_delegate(
+                            {"delegate_mode": "isolated", "prompt": "Try to escape."}
+                        )
                 self.assertEqual(blocked.exception.code, "SERVICE_UNAVAILABLE")
                 self.assertFalse(outside.exists())
             finally:
@@ -3123,6 +3689,7 @@ Maven home: /usr/share/maven
                     with self.assertRaises(ToolFailure) as timed_out:
                         runtime.antigravity_delegate(
                             {
+                                "delegate_mode": "isolated",
                                 "prompt": "Hang for regression test.",
                                 "timeout_seconds": 1,
                             }
@@ -3182,7 +3749,10 @@ Maven home: /usr/share/maven
                 ):
                     with self.assertRaises(ToolFailure) as unavailable:
                         runtime.antigravity_delegate(
-                            {"prompt": "Transient failure without retry."}
+                            {
+                                "delegate_mode": "isolated",
+                                "prompt": "Transient failure without retry.",
+                            }
                         )
                     self.assertEqual(unavailable.exception.code, "SERVICE_UNAVAILABLE")
                     self.assertTrue(unavailable.exception.retryable)
@@ -3194,6 +3764,7 @@ Maven home: /usr/share/maven
                     counter.unlink()
                     result = runtime.antigravity_delegate(
                         {
+                            "delegate_mode": "isolated",
                             "prompt": "Retry one transient failure.",
                             "retry_transient": True,
                         }
@@ -3245,6 +3816,7 @@ Maven home: /usr/share/maven
                 ):
                     result = runtime.antigravity_delegate(
                         {
+                            "delegate_mode": "isolated",
                             "prompt": "Retry one transient failure.",
                             "retry_transient": True,
                         }
@@ -3300,7 +3872,9 @@ Maven home: /usr/share/maven
                     ),
                 ):
                     with self.assertRaises(ToolFailure) as cleanup_error:
-                        runtime.antigravity_delegate({"prompt": "Inspect only."})
+                        runtime.antigravity_delegate(
+                            {"delegate_mode": "isolated", "prompt": "Inspect only."}
+                        )
                 self.assertEqual(cleanup_error.exception.code, "GIT_ERROR")
                 self.assertIn(
                     "remove isolated Antigravity worktree",
@@ -3341,6 +3915,7 @@ Maven home: /usr/share/maven
                 ):
                     result = runtime.antigravity_delegate(
                         {
+                            "delegate_mode": "isolated",
                             "prompt": "Add a delegated marker file.",
                             "timeout_seconds": 30,
                         }
@@ -3395,6 +3970,7 @@ Maven home: /usr/share/maven
                     with self.assertRaises(ToolFailure) as conflict:
                         runtime.antigravity_delegate(
                             {
+                                "delegate_mode": "isolated",
                                 "prompt": "Add a delegated marker file.",
                                 "timeout_seconds": 30,
                             }
@@ -3448,6 +4024,7 @@ Maven home: /usr/share/maven
                     with self.assertRaises(ToolFailure) as conflict:
                         runtime.antigravity_delegate(
                             {
+                                "delegate_mode": "isolated",
                                 "prompt": "Add a delegated marker file.",
                                 "timeout_seconds": 30,
                             }
@@ -3489,7 +4066,11 @@ Maven home: /usr/share/maven
                 ):
                     with self.assertRaises(ToolFailure) as denied:
                         runtime.antigravity_delegate(
-                            {"prompt": "Inspect the repository.", "timeout_seconds": 30}
+                            {
+                                "delegate_mode": "isolated",
+                                "prompt": "Inspect the repository.",
+                                "timeout_seconds": 30,
+                            }
                         )
                 self.assertEqual(denied.exception.code, "ACCESS_DENIED")
                 self.assertEqual(

@@ -65,6 +65,31 @@ with distinctive path substrings and the test asserts none of them appear
 anywhere in the serialized payload, and that a disabled session never reaches
 the sender at all.
 
+## Local audit result-size counters
+
+The local `audit.jsonl` is separate from opt-in telemetry and is never uploaded
+by the telemetry sender. For each measurable final MCP tool result it records
+three normalized integer counters:
+
+- `model_text_bytes`: UTF-8 bytes in final `type=text` content blocks after
+  tool-specific rendering and bounding;
+- `structured_content_bytes`: UTF-8 bytes of `structuredContent` serialized as
+  compact JSON with sorted keys, `ensure_ascii=false`, and no extra whitespace;
+- `mcp_result_bytes`: UTF-8 bytes of the whole final
+  `content + structuredContent + isError` object using that same canonical
+  compact-JSON serialization.
+
+These counters describe the in-process MCP tool-result object **before**
+JSON-RPC/HTTP/stdio transport wrapping. They are not tokenizer token counts,
+ChatGPT context-window usage or percentages, network bytes on the wire, hidden
+model/tool overhead, or bytes retained behind output references but omitted from
+the returned result. If a result cannot be measured safely, the local audit
+records the counters as unknown and the tool result is still returned normally.
+
+`devmcp audit report` aggregates known local counters and reports legacy or
+otherwise unmeasured events separately instead of treating missing metrics as
+zero.
+
 ## Delivery guarantees
 
 Events queue in memory on a bounded queue serviced by a daemon thread with a

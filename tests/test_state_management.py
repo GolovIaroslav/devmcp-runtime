@@ -21,7 +21,11 @@ from coding_tools_mcp.managed_worktree import (
     registered_worktrees,
 )
 from coding_tools_mcp.processes import ExecSession
-from coding_tools_mcp.session_state import LogicalContextRegistry, SharedJobRegistry
+from coding_tools_mcp.session_state import (
+    ExecOperationRecord,
+    LogicalContextRegistry,
+    SharedJobRegistry,
+)
 from coding_tools_mcp.state_checkpoint import (
     read_authoritative_state_checkpoint,
     write_state_checkpoint,
@@ -136,6 +140,300 @@ def new_context_runtime(
 
 
 class StateManagementTests(TestCase):
+    def test_live_request_cancellation_owner_and_duplicate_id_isolation(self) -> None:
+        import threading
+        from coding_tools_mcp.protocol import dispatch_rpc
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = init_repo(root)
+            contexts = LogicalContextRegistry()
+            jobs = SharedJobRegistry(context_registry=contexts)
+            runtime, owner = new_context_runtime(repo, contexts, shared_jobs=jobs)
+            foreign = contexts.create(repo, repo, repo).context_id
+            runtime.initialized = True
+            result = {}
+
+            def wait() -> None:
+                result["owner"] = runtime.call_tool(
+                    "wait_for_external",
+                    {"seconds": 4, "timeout_seconds": 4, "context_id": owner},
+                    request_id="same-id",
+                )
+
+            thread = threading.Thread(target=wait)
+            thread.start()
+            try:
+                for _ in range(200):
+                    with runtime.request_sessions_lock:
+                        started = "same-id" in runtime.request_cancel_events
+                    if started:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(started)
+                duplicate = runtime.call_tool(
+                    "server_info", {"context_id": foreign}, request_id="same-id"
+                )
+                self.assertEqual(
+                    duplicate["structuredContent"]["error"]["code"],
+                    "REQUEST_ID_CONFLICT",
+                )
+                with runtime.request_sessions_lock:
+                    event = runtime.request_cancel_events["same-id"]
+                    self.assertEqual(runtime.request_owners["same-id"], owner)
+                # A validated foreign logical context cannot cancel internally.
+                runtime.request_context.logical_context_id = foreign
+                runtime.cancel_request("same-id")
+                runtime.request_context.logical_context_id = None
+                self.assertFalse(event.is_set())
+                # In a single-peer stdio Runtime, standard cancellation works.
+                dispatch_rpc(
+                    runtime,
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": "same-id"},
+                    },
+                )
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(
+                    result["owner"]["structuredContent"]["status"], "cancelled"
+                )
+                with runtime.request_sessions_lock:
+                    self.assertNotIn("same-id", runtime.request_cancel_events)
+                    self.assertNotIn("same-id", runtime.request_owners)
+            finally:
+                runtime.request_context.logical_context_id = None
+                if thread.is_alive():
+                    with runtime.request_sessions_lock:
+                        event = runtime.request_cancel_events.get("same-id")
+                    if event is not None:
+                        event.set()
+                    thread.join(timeout=5)
+                jobs.close()
+                runtime.close()
+                contexts.close()
+
+    def test_notification_cancel_requires_active_matching_context_and_ignores_expired(
+        self,
+    ) -> None:
+        import threading
+        from coding_tools_mcp.protocol import dispatch_rpc
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = init_repo(root)
+            contexts = LogicalContextRegistry()
+            jobs = SharedJobRegistry(context_registry=contexts)
+            runtime, owner = new_context_runtime(repo, contexts, shared_jobs=jobs)
+            foreign = contexts.create(repo, repo, repo).context_id
+            runtime.initialized = True
+            event = threading.Event()
+            runtime.request_cancel_events[10] = event
+            runtime.request_owners[10] = owner
+
+            def notify(request: int = 10) -> None:
+                self.assertIsNone(
+                    dispatch_rpc(
+                        runtime,
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/cancelled",
+                            "params": {"requestId": request},
+                        },
+                    )
+                )
+
+            try:
+                runtime.request_context.logical_context_id = foreign
+                notify()
+                self.assertFalse(event.is_set())
+                runtime.request_context.logical_context_id = None
+                notify(11)
+                self.assertFalse(event.is_set())
+                notify()
+                self.assertTrue(event.is_set())
+                with runtime.request_sessions_lock:
+                    runtime.request_cancel_events.pop(10)
+                    runtime.request_owners.pop(10)
+                event.clear()
+                notify()
+                self.assertFalse(event.is_set())
+            finally:
+                runtime.request_context.logical_context_id = None
+                jobs.close()
+                runtime.close()
+                contexts.close()
+
+    def test_cancel_session_and_cancel_request_cannot_bypass_shared_job_ownership(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = init_repo(root)
+            with patch.dict("os.environ", {"DEVMCP_CONFIG_DIR": str(root / "config")}):
+                contexts = LogicalContextRegistry()
+                jobs = SharedJobRegistry(
+                    completed_ttl_seconds=1, context_registry=contexts
+                )
+                runtime, owner_id = new_context_runtime(
+                    repo, contexts, shared_jobs=jobs
+                )
+                foreign = contexts.create(repo, repo, repo)
+                process = subprocess.Popen(
+                    [sys.executable, "-c", "pass"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                process.wait(timeout=5)
+                session = ExecSession(session_id=jobs.new_handle(), process=process)
+                session.refresh_status()
+                jobs.register(session, owner_context_id=owner_id, owner_runtime=runtime)
+                runtime.sessions[session.session_id] = session
+                runtime.request_sessions["foreign-request"] = session.session_id
+                try:
+                    with patch.object(
+                        runtime, "_terminate_session", return_value=True
+                    ) as terminate:
+                        runtime.request_context.logical_context_id = foreign.context_id
+                        with self.assertRaises(ToolFailure) as denied:
+                            runtime.cancel_session(session.session_id)
+                        self.assertEqual(denied.exception.code, "ACCESS_DENIED")
+                        terminate.assert_not_called()
+                        self.assertTrue(jobs.contains(session.session_id))
+                        event = __import__("threading").Event()
+                        runtime.request_cancel_events["foreign-request"] = event
+                        runtime.request_owners["foreign-request"] = owner_id
+                        runtime.cancel_request("foreign-request")
+                        self.assertFalse(event.is_set())
+                        runtime.cancel_request("foreign-request")
+                        self.assertFalse(event.is_set())
+                        terminate.assert_not_called()
+
+                        runtime.request_context.logical_context_id = None
+                        original_context_id = runtime.logical_context_id
+                        runtime.logical_context_id = None
+                        try:
+                            runtime.cancel_session(session.session_id)
+                        finally:
+                            runtime.logical_context_id = original_context_id
+                        terminate.assert_not_called()
+                        self.assertTrue(jobs.contains(session.session_id))
+
+                        runtime.request_context.logical_context_id = owner_id
+                        runtime.cancel_session(session.session_id)
+                        terminate.assert_called_once_with(session)
+                finally:
+                    runtime.request_context.logical_context_id = None
+                    jobs.close()
+                    runtime.close()
+                    contexts.close()
+
+    def test_expired_shared_job_is_not_resurrected_from_runtime_local_sessions(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _head = init_repo(root)
+            with patch.dict("os.environ", {"DEVMCP_CONFIG_DIR": str(root / "config")}):
+                contexts = LogicalContextRegistry()
+                jobs = SharedJobRegistry(
+                    completed_ttl_seconds=1, context_registry=contexts
+                )
+                runtime, owner_id = new_context_runtime(
+                    repo, contexts, shared_jobs=jobs
+                )
+                foreign = contexts.create(repo, repo, repo)
+                process = subprocess.Popen(
+                    [sys.executable, "-c", "print('owner-only-output')"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                process.wait(timeout=5)
+                session = ExecSession(session_id=jobs.new_handle(), process=process)
+                session.append_stdout(b"owner-only-output\n")
+                session.refresh_status()
+                jobs.register(session, owner_context_id=owner_id, owner_runtime=runtime)
+                # Mimic a retained runtime-local handle whose shared ownership
+                # record has expired. A foreign context must never read it.
+                runtime.sessions[session.session_id] = session
+                try:
+                    runtime.request_context.logical_context_id = foreign.context_id
+                    with self.assertRaises(ToolFailure) as guarded:
+                        runtime.job_status({"session_id": session.session_id})
+                    self.assertEqual(guarded.exception.code, "ACCESS_DENIED")
+
+                    session.completed_at = time.time() - 10
+                    jobs.prune()
+                    self.assertFalse(jobs.contains(session.session_id))
+
+                    self.assertEqual(
+                        runtime.job_status({"session_id": session.session_id})[
+                            "status"
+                        ],
+                        "not_found",
+                    )
+                    with self.assertRaises(ToolFailure) as output:
+                        runtime._get_output_session(session.session_id)
+                    self.assertEqual(output.exception.code, "SESSION_NOT_FOUND")
+                    with self.assertRaises(ToolFailure) as input_session:
+                        runtime._get_session(session.session_id)
+                    self.assertEqual(input_session.exception.code, "SESSION_NOT_FOUND")
+                finally:
+                    runtime.request_context.logical_context_id = None
+                    jobs.close()
+                    runtime.close()
+                    contexts.close()
+
+    def test_exec_argv_unknown_operation_outcome_fails_closed_before_spawn(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _head = init_repo(root)
+            with patch.dict("os.environ", {"DEVMCP_CONFIG_DIR": str(root / "config")}):
+                registry = LogicalContextRegistry()
+                runtime, context_id = new_context_runtime(repo, registry)
+                try:
+                    state = registry.get(context_id)
+                    assert state is not None
+                    state.explicit = True
+                    arguments = {
+                        "argv": [
+                            sys.executable,
+                            "-c",
+                            (
+                                "from pathlib import Path; "
+                                "Path('unexpected-unknown-outcome-spawn.txt').write_text("
+                                "'spawn\\n', encoding='utf-8')"
+                            ),
+                        ],
+                        "transaction_mode": "discard",
+                        "operation_key": "unknown-outcome-key",
+                    }
+                    fingerprint = runtime._exec_argv_operation_fingerprint(
+                        arguments, context_id=context_id
+                    )
+                    state.exec_operations["unknown-outcome-key"] = ExecOperationRecord(
+                        effect_fingerprint=fingerprint,
+                        session_id=None,
+                    )
+
+                    with self.assertRaises(ToolFailure) as unknown:
+                        runtime.exec_argv(arguments)
+                    self.assertEqual(
+                        unknown.exception.code, "OPERATION_OUTCOME_UNKNOWN"
+                    )
+                    self.assertFalse(
+                        (repo / "unexpected-unknown-outcome-spawn.txt").exists()
+                    )
+                finally:
+                    runtime.close()
+                    registry.close()
+
     def test_absolute_canonical_patch_path_stays_in_managed_worktree(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -145,7 +443,10 @@ class StateManagementTests(TestCase):
                 first, _first_context = new_context_runtime(repo, registry)
                 second, second_context = new_context_runtime(repo, registry)
                 try:
-                    first_claim = first.call_tool("exec_argv", {"argv": ["true"]})
+                    first_claim = first.call_tool(
+                        "exec_argv",
+                        {"argv": [sys.executable, "-c", "pass"]},
+                    )
                     self.assertFalse(first_claim.get("isError", False), first_claim)
 
                     canonical_file = repo / "tracked.txt"

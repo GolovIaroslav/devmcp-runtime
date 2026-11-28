@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import patch
 
@@ -147,6 +148,122 @@ class MCPContractTests(ComplianceTestCase):
             self.client.call_tool("get_default_cwd", {})
         )
         self.assertEqual(original_cwd.get("default_cwd"), "src")
+
+    def test_authenticated_http_session_rejects_other_bearer_principal(self) -> None:
+        command = (
+            f"{sys.executable} -m coding_tools_mcp --workspace {{workspace}} "
+            "--host 127.0.0.1 --port {port} "
+            "--auth-token auth-test-alpha --extra-auth-token auth-test-beta"
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "CODING_TOOLS_MCP_SERVER_CMD": command,
+                "CODING_TOOLS_MCP_AUTH_TOKEN": "auth-test-alpha",
+            },
+        ):
+            with MCPClient(self.workspace.root) as owner:
+                owner_id = str(owner.session_id)
+                self.assertEqual(owner.rpc("ping", {}), {})
+                with patch.dict(
+                    os.environ, {"CODING_TOOLS_MCP_AUTH_TOKEN": "auth-test-beta"}
+                ):
+                    with MCPClient(self.workspace.root, url=owner.url) as other:
+                        self.assertNotEqual(str(other.session_id), owner_id)
+                        self.assertEqual(other.rpc("ping", {}), {})
+                        # A valid alternative token cannot use or DELETE the owner's ID.
+                        for method in ("POST", "DELETE"):
+                            with self.subTest(method=method):
+                                data = (
+                                    json.dumps(
+                                        {
+                                            "jsonrpc": "2.0",
+                                            "id": f"foreign-{method}",
+                                            "method": "ping",
+                                            "params": {},
+                                        }
+                                    ).encode("utf-8")
+                                    if method == "POST"
+                                    else None
+                                )
+                                request = urllib.request.Request(
+                                    str(owner.url),
+                                    data=data,
+                                    method=method,
+                                    headers={
+                                        "Authorization": "Bearer auth-test-beta",
+                                        "Mcp-Session-Id": owner_id,
+                                        "MCP-Protocol-Version": "2025-11-25",
+                                        "Content-Type": "application/json",
+                                        "Accept": "application/json, text/event-stream",
+                                    },
+                                )
+                                with self.assertRaises(urllib.error.HTTPError) as error:
+                                    urllib.request.urlopen(request, timeout=5)
+                                self.assertEqual(error.exception.code, 404)
+                self.assertEqual(owner.rpc("ping", {}), {})
+
+    def test_http_owner_cancellation_is_isolated_from_sibling_session(self) -> None:
+        """Exercise standard cancellation through real concurrent HTTP requests."""
+        self.assertIsNotNone(self.client.url)
+        request_id = "http-owner-cancel-scope"
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for_external",
+                    "arguments": {"seconds": 4, "timeout_seconds": 4},
+                },
+            }
+        ).encode("utf-8")
+
+        def send_cancel(session_id: str) -> None:
+            payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": request_id, "reason": "test cancellation"},
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                str(self.client.url),
+                data=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-11-25",
+                    "Mcp-Session-Id": session_id,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as reply:
+                self.assertEqual(reply.status, 202)
+                self.assertEqual(reply.read(), b"")
+
+        with MCPClient(self.workspace.root, url=self.client.url) as sibling:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    self.raw_http_post,
+                    body,
+                    headers={"Mcp-Session-Id": str(self.client.session_id)},
+                )
+                # A sibling may notify the same ID but must not cancel this owner.
+                time.sleep(0.35)
+                send_cancel(str(sibling.session_id))
+                time.sleep(0.25)
+                self.assertFalse(
+                    future.done(), "Sibling session cancelled owner request"
+                )
+                send_cancel(str(self.client.session_id))
+                status, response = future.result(timeout=5)
+                self.assertEqual(status, 200)
+                self.assertEqual(response.get("id"), request_id)
+                result = response.get("result", {})
+                self.assertEqual(
+                    result.get("structuredContent", {}).get("status"), "cancelled"
+                )
 
     def test_tools_list_excludes_forbidden_product_layer_tools(self) -> None:
         names = {str(tool.get("name", "")) for tool in self.client.list_tools()}
@@ -474,6 +591,27 @@ class MCPContractTests(ComplianceTestCase):
             "Unknown MCP session", rejected.get("error", {}).get("message", "")
         )
 
+    def test_http_delete_rejects_untrusted_origin_without_closing_session(self) -> None:
+        self.assertIsNotNone(self.client.url)
+        with MCPClient(self.workspace.root, url=self.client.url) as sibling:
+            session_id = str(sibling.session_id)
+            parsed = urllib.parse.urlparse(str(self.client.url))
+            base = f"{parsed.scheme}://{parsed.netloc}"
+            status, _, body = self.raw_base_http_request(
+                base,
+                "DELETE",
+                parsed.path or "/mcp",
+                headers={
+                    "Mcp-Session-Id": session_id,
+                    "Origin": "https://evil.example",
+                },
+            )
+            self.assertEqual(status, 403)
+            rejected = json.loads(body)
+            self.assertEqual(rejected.get("error", {}).get("code"), -32600)
+            self.assertIn("Origin denied", rejected.get("error", {}).get("message", ""))
+            self.assertEqual(sibling.rpc("ping", {}), {})
+
     def test_http_delete_terminates_only_the_selected_session(self) -> None:
         self.assertIsNotNone(self.client.url)
         with MCPClient(self.workspace.root, url=self.client.url) as sibling:
@@ -501,22 +639,34 @@ class MCPContractTests(ComplianceTestCase):
         self.assertEqual(still_alive, {})
 
     def test_http_post_accepts_tunnel_and_tool_subpaths(self) -> None:
-        body = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}'
         session_header = {"Mcp-Session-Id": str(self.client.session_id)}
-        for path in (
-            "/",
-            "/mcp",
-            "/mcp/mcp",
-            "/list_projects",
-            "/current_project",
-            "/mcp/list_projects",
-            "/mcp/current_project",
+        # MCP request IDs may not be reused within a session, even after a reply.
+        for index, path in enumerate(
+            (
+                "/",
+                "/mcp",
+                "/mcp/mcp",
+                "/list_projects",
+                "/current_project",
+                "/mcp/list_projects",
+                "/mcp/current_project",
+            )
         ):
             with self.subTest(path=path):
+                request_id = f"route-ping-{index}"
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "ping",
+                        "params": {},
+                    }
+                ).encode("utf-8")
                 status, response = self.raw_http_post(
                     body, headers=session_header, path=path
                 )
                 self.assertEqual(status, 200, f"Path {path} returned status {status}")
+                self.assertEqual(response.get("id"), request_id)
                 self.assertEqual(response.get("result"), {})
 
     def test_http_discovery_endpoints_return_server_card_metadata(self) -> None:

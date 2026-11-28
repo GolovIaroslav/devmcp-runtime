@@ -7,6 +7,49 @@ from typing import Any
 MODEL_TEXT_SAFETY_LIMIT_BYTES = (2 * 1_048_576) + 65_536
 
 
+def tool_result_byte_metrics(result: dict[str, Any]) -> dict[str, int | None]:
+    """Measure the final MCP tool-result object before transport wrapping."""
+
+    try:
+        model_text_bytes = 0
+        content = result.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "text"
+                    and isinstance(item.get("text"), str)
+                ):
+                    model_text_bytes += len(item["text"].encode("utf-8"))
+        structured_content_bytes = len(
+            json.dumps(
+                result.get("structuredContent"),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+        mcp_result_bytes = len(
+            json.dumps(
+                result,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+    except (TypeError, ValueError, OverflowError, UnicodeEncodeError):
+        return {
+            "model_text_bytes": None,
+            "structured_content_bytes": None,
+            "mcp_result_bytes": None,
+        }
+    return {
+        "model_text_bytes": model_text_bytes,
+        "structured_content_bytes": structured_content_bytes,
+        "mcp_result_bytes": mcp_result_bytes,
+    }
+
+
 def make_tool_result(
     tool_name: str,
     payload: dict[str, Any],
@@ -236,6 +279,23 @@ def _render_exec(payload: dict[str, Any]) -> str:
     return "\n".join(sections)
 
 
+def _render_job_status(payload: dict[str, Any]) -> str:
+    status = str(payload.get("status", "unknown"))
+    exit_code = payload.get("exit_code")
+    header = f"Status: {status}"
+    if exit_code is not None:
+        header += f"; exit code {exit_code}"
+    preview = payload.get("preview")
+    if not isinstance(preview, str) or not preview:
+        return header
+    suffix = (
+        "\nPreview truncated; use job_output/read_output for full retained output."
+        if payload.get("preview_truncated")
+        else ""
+    )
+    return header + "\n" + preview + suffix
+
+
 def _render_read_output(payload: dict[str, Any]) -> str:
     content = payload.get("content")
     if not isinstance(content, str):
@@ -437,6 +497,7 @@ _RENDERERS = {
     "apply_patch": _render_patch,
     "exec_command": _render_exec,
     "write_stdin": _render_exec,
+    "job_status": _render_job_status,
     "kill_session": _render_kill,
     "read_output": _render_read_output,
     "git_status": _render_git_status,

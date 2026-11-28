@@ -222,6 +222,11 @@ def spawn_process(
 class ExecSession:
     session_id: str
     process: subprocess.Popen[bytes]
+    delegation_kind: str | None = None
+    guidance_run_dir: str | None = None
+    guidance_session: bool = False
+    guidance_evidence: dict[str, Any] | None = None
+    guidance_finished: bool = False
     timeout_at: float | None = None
     warnings: list[str] = field(default_factory=list)
     stdout: bytearray = field(default_factory=bytearray)
@@ -244,10 +249,18 @@ class ExecSession:
     signal_name: str | None = None
     timed_out: bool = False
     terminating: bool = False
+    operation_replay_result: dict[str, Any] | None = field(default=None, repr=False)
+    operation_replay_finalize: Callable[[], dict[str, Any]] | None = field(
+        default=None, repr=False
+    )
+    operation_replay_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False
+    )
     pty_master_fd: int | None = None
     resource_cleanup: Callable[[], None] | None = field(default=None, repr=False)
     auto_release_resources_on_exit: bool = True
     _stdin_closed: bool = False
+    _stdin_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _resource_cleanup_done: bool = field(default=False, repr=False)
     _reaper_started: bool = field(default=False, repr=False)
     _resource_cleanup_lock: threading.Lock = field(
@@ -282,6 +295,14 @@ class ExecSession:
             )
 
     def write_input(self, data: bytes) -> None:
+        with self._stdin_lock:
+            try:
+                self._write_input(data)
+            finally:
+                if self._stdin_closed:
+                    self._close_stdin_stream()
+
+    def _write_input(self, data: bytes) -> None:
         if self._stdin_closed:
             raise ToolFailure(
                 "SESSION_CLOSED", "Session stdin is closed.", category="runtime"
@@ -305,9 +326,20 @@ class ExecSession:
         if self.pty_master_fd is not None or self._stdin_closed:
             return
         self._stdin_closed = True
-        if self.process.stdin is not None:
+        # A pipe writer can hold the Windows CRT/BufferedWriter lock indefinitely.
+        # Never wait for it during cleanup; the writer closes its stream on return.
+        if not self._stdin_lock.acquire(blocking=False):
+            return
+        try:
+            self._close_stdin_stream()
+        finally:
+            self._stdin_lock.release()
+
+    def _close_stdin_stream(self) -> None:
+        stream = getattr(self.process, "stdin", None)
+        if stream is not None:
             try:
-                self.process.stdin.close()
+                stream.close()
             except OSError:
                 pass
 
@@ -332,8 +364,14 @@ class ExecSession:
             return True
 
     def close_process_streams(self) -> None:
+        self.close_stdin()
+        # Do not close stdout/stderr if reader threads are still running.
+        # On Windows (CRT), closing an anonymous pipe while a worker thread is
+        # blocked inside os.read() deadlocks on the CRT internal file lock (_lock_fhandle).
+        # Reader threads safely close stdout/stderr in their own finally block upon EOF.
+        if any(t.is_alive() for t in self.reader_threads):
+            return
         for stream in (
-            getattr(self.process, "stdin", None),
             getattr(self.process, "stdout", None),
             getattr(self.process, "stderr", None),
         ):
@@ -355,17 +393,26 @@ class ExecSession:
             if cleanup is not None:
                 cleanup()
 
-    def snapshot_since_cursor(self, max_output_bytes: int) -> dict[str, Any]:
+    def snapshot_since_cursor(
+        self, max_output_bytes: int, *, from_retained_start: bool = False
+    ) -> dict[str, Any]:
         self.refresh_status()
         with self.lock:
-            stdout_omitted = max(0, self.stdout_start_offset - self.stdout_cursor)
-            stderr_omitted = max(0, self.stderr_start_offset - self.stderr_cursor)
-            stdout_start = max(0, self.stdout_cursor - self.stdout_start_offset)
-            stderr_start = max(0, self.stderr_cursor - self.stderr_start_offset)
+            if from_retained_start:
+                stdout_omitted = self.stdout_start_offset
+                stderr_omitted = self.stderr_start_offset
+                stdout_start = 0
+                stderr_start = 0
+            else:
+                stdout_omitted = max(0, self.stdout_start_offset - self.stdout_cursor)
+                stderr_omitted = max(0, self.stderr_start_offset - self.stderr_cursor)
+                stdout_start = max(0, self.stdout_cursor - self.stdout_start_offset)
+                stderr_start = max(0, self.stderr_cursor - self.stderr_start_offset)
             stdout_bytes = bytes(self.stdout[stdout_start:])
             stderr_bytes = bytes(self.stderr[stderr_start:])
-            self.stdout_cursor = self.stdout_total_bytes
-            self.stderr_cursor = self.stderr_total_bytes
+            if not from_retained_start:
+                self.stdout_cursor = self.stdout_total_bytes
+                self.stderr_cursor = self.stderr_total_bytes
         stdout_truncation = truncate_output_bytes_tail(stdout_bytes, max_output_bytes)
         stderr_truncation = truncate_output_bytes_tail(stderr_bytes, max_output_bytes)
         if self.timed_out:

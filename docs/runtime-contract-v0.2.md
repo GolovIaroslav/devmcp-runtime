@@ -150,7 +150,7 @@ Tool failures keep the same envelope with `isError: true`, a readable error in
 Known tool error codes include:
 
 ```json
-["ABSOLUTE_PATH_DENIED", "ACCESS_DENIED", "AGENT_TASK_FAILED", "BINARY_FILE", "CAPABILITY_UNAVAILABLE", "CONTEXT_INVALID", "CONTEXT_NOT_FOUND", "EXECUTION_DENIED", "EXECUTOR_FAILED", "EXECUTOR_PROTOCOL_ERROR", "GIT_CONFLICT", "GIT_ERROR", "GIT_NOT_FOUND", "HOST_CLI_PROBE_FAILED", "INTERNAL_ERROR", "INVALID_ARGUMENT", "INVALID_STATE", "IS_DIRECTORY", "NOT_A_DIRECTORY", "NOT_FOUND", "NOT_IMPLEMENTED", "OUTPUT_TOO_LARGE", "PATCH_BASELINE_LIMIT", "PATCH_CONFLICT", "PATCH_CONTEXT_AMBIGUOUS", "PATCH_CONTEXT_NOT_FOUND", "PATCH_FAILED", "PATCH_HUNKS_OVERLAP", "PATCH_ROLLBACK_FAILED", "PATH_OUTSIDE_WORKSPACE", "PERMISSION_REQUIRED", "PROJECT_ENVIRONMENT_ERROR", "REMOTE_HEAD_MISMATCH", "RUNTIME_DIR_UNWRITABLE", "SANDBOX_FAILED", "SANDBOX_UNAVAILABLE", "SERVICE_COMMAND_FAILED", "SERVICE_UNAVAILABLE", "SESSION_CLOSED", "SESSION_LIMIT_REACHED", "SESSION_NOT_FOUND", "STATE_DRIFT", "SYMLINK_ESCAPE", "TIMEOUT", "TRANSACTION_CONFLICT", "TRANSACTION_SNAPSHOT_FAILED", "TRANSACTION_TOO_LARGE", "TRANSACTION_UNSAFE_CHANGE", "TTY_UNSUPPORTED", "UNSUPPORTED_ENCODING", "WRITER_LEASE_CONFLICT"]
+["ABSOLUTE_PATH_DENIED", "ACCESS_DENIED", "AGENT_TASK_FAILED", "BINARY_FILE", "CAPABILITY_UNAVAILABLE", "CONTEXT_INVALID", "CONTEXT_NOT_FOUND", "EXECUTION_DENIED", "EXECUTOR_FAILED", "EXECUTOR_PROTOCOL_ERROR", "GIT_CONFLICT", "GIT_ERROR", "GIT_NOT_FOUND", "HOST_CLI_PROBE_FAILED", "INTERNAL_ERROR", "INVALID_ARGUMENT", "INVALID_STATE", "IS_DIRECTORY", "NOT_A_DIRECTORY", "NOT_FOUND", "NOT_IMPLEMENTED", "OPERATION_KEY_CONFLICT", "OPERATION_OUTCOME_UNKNOWN", "OPERATION_RESULT_UNAVAILABLE", "OUTPUT_TOO_LARGE", "PATCH_BASELINE_LIMIT", "PATCH_CONFLICT", "PATCH_CONTEXT_AMBIGUOUS", "PATCH_CONTEXT_NOT_FOUND", "PATCH_FAILED", "PATCH_HUNKS_OVERLAP", "PATCH_ROLLBACK_FAILED", "PATH_OUTSIDE_WORKSPACE", "PERMISSION_REQUIRED", "PROJECT_ENVIRONMENT_ERROR", "REMOTE_HEAD_MISMATCH", "REQUEST_ID_CONFLICT", "REQUEST_ID_HISTORY_FULL", "REQUEST_ID_REUSED", "RUNTIME_DIR_UNWRITABLE", "SANDBOX_FAILED", "SANDBOX_UNAVAILABLE", "SERVICE_COMMAND_FAILED", "SERVICE_UNAVAILABLE", "SESSION_CLOSED", "SESSION_LIMIT_REACHED", "SESSION_NOT_FOUND", "STATE_DRIFT", "SYMLINK_ESCAPE", "TIMEOUT", "TRANSACTION_CONFLICT", "TRANSACTION_SNAPSHOT_FAILED", "TRANSACTION_TOO_LARGE", "TRANSACTION_UNSAFE_CHANGE", "TTY_UNSUPPORTED", "UNSUPPORTED_ENCODING", "WRITER_LEASE_CONFLICT"]
 ```
 
 Error categories are `validation`, `security`, `permission`, `runtime`,
@@ -175,17 +175,29 @@ A running command returns:
   "status": "running",
   "session_id": "...",
   "next_action": {
-    "tool": "write_stdin",
-    "arguments": {"session_id": "...", "chars": "", "yield_time_ms": 10000}
+    "tool": "job_status",
+    "arguments": {"session_id": "...", "wait_ms": 10000, "include_output": true, "preview_bytes": 2048}
   }
 }
 ```
 
-Call `write_stdin` with empty `chars` to poll. `read_output` is needed only when
-output is truncated or a caller explicitly requested compact retained output.
-Its offsets are absolute and independent for stdout and stderr. A single
-truncated stream is selected by `next_action`; when both streams are truncated,
-`next_actions` contains one executable `read_output` call for each stream.
+Call `job_status` to poll a non-interactive command. A terminal poll may request
+`include_output=true` for a bounded `preview`; this does not consume retained
+output. `job_output` and `read_output` remain available for the full retained
+stdout/stderr, whose offsets are absolute and independent. Call `write_stdin`
+with empty `chars` only to poll an interactive/TTY session, or with non-empty
+`chars` to provide input.
+
+### job_status
+
+Inputs: `"session_id"`, `"wait_ms"`, `"include_output"`, `"preview_bytes"`.
+
+Annotations: `{"title":"Job status","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`.
+
+Returns status and exit code without consuming output. With
+`include_output=true` on a completed job, `preview` is bounded by
+`preview_bytes` (maximum 4096 bytes) and `output_refs` keeps access to the full
+retained streams. The default is `include_output=false` for compatibility.
 
 Active processes, completed-output sessions, per-session bytes, and total
 runtime bytes are bounded. Completed sessions have a TTL. POSIX `tty=true` uses
@@ -328,13 +340,26 @@ files. HTTP reconnects retain it when the same `context_id` is supplied.
 
 ### list_projects
 
-Inputs: none.
+Inputs: optional `"query"`, `"path"`, `"max_results"`, `"compact"`.
 
 Annotations: `{"title":"List projects","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`.
 
-Discovers Git repositories under operator-approved project roots. Discovery is
-bounded, canonicalized, does not follow symlinks, and does not change the active
-project.
+Discovers Git repositories under operator-approved project roots without following
+symlinks or changing the active project. The empty request (`{}`) retains
+exactly the legacy full project records, their deterministic ordering,
+`active_project`, and `project_roots` with no extra response fields.
+
+Optional `"query"` is a case-insensitive literal substring against an existing
+project's id, name, relative_path and absolute path. Optional `"path"` performs
+exact absolute-path matching against the already-discovered canonical records.
+Both filters apply when provided, without widening configured roots. Invalid
+types, unknown properties, empty or whitespace-only selectors, relative paths,
+and limits outside 1–100 fail with actionable validation errors.
+
+Any opt-in request filters before limiting to `"max_results"` (default 50).
+`"compact": true` keeps id, name, relative_path and path in each record.
+Opt-in results add `total_matches` (before limiting) and `truncated` (omitted
+matches). Active selection is unchanged.
 
 ### select_project
 
@@ -507,11 +532,30 @@ Exactly one of `cmd` or `argv` is required. BUILD is the default execution mode 
 
 ### exec_argv
 
-Inputs: `"argv"`, `"cwd"`, `"workdir"`, `"timeout_ms"`, `"yield_time_ms"`, `"env"`, `"transaction_mode"`, `"state_effect"`, `"max_output_bytes"`, `"tty"`, `"stdin"`, `"verbosity"`, `"preview_bytes"`, `"task_id"`.
+Inputs: `"argv"`, `"cwd"`, `"workdir"`, `"timeout_ms"`, `"yield_time_ms"`, `"env"`, `"transaction_mode"`, `"state_effect"`, `"max_output_bytes"`, `"tty"`, `"stdin"`, `"verbosity"`, `"preview_bytes"`, `"task_id"`, `"operation_key"`.
 
 Annotations: `{"title":"Exec argv","readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}`.
 
 Preferred structured developer execution primitive. It never invokes a shell to interpret `argv`. BUILD runs directly with host-user authority; PLAN denies execution. `transaction_mode="apply"` remains an explicit bounded snapshot/commit compatibility path; baseline conflicts fail with `TRANSACTION_CONFLICT` rather than overwriting concurrent/user WIP. `state_effect` has the same unmanaged-by-default / explicit `selected_repo` semantics as `exec_command`. No rollback path uses `git reset --hard`.
+
+`operation_key` is an optional process-lifetime retry guard for `exec_argv`.
+It requires an explicitly supplied, already-existing `context_id`. The key is
+bound to the canonical project/workspace, context/task scope, and effect
+arguments: `argv`, resolved workdir, caller-supplied environment, timeout,
+transaction/state-effect mode, TTY/stdin, and `task_id`. Delivery controls such
+as `yield_time_ms`, output limits, preview size, and verbosity are not part of
+the effect identity. A same-key retry while the admitted process is still
+running returns the same `session_id` without another spawn. If the admitted
+job reaches a terminal state while it remains retained, a same-key retry
+finalizes or replays that retained terminal response without spawning again,
+including when the original caller-visible response was still `running`. A
+completed replay preserves the original admitted call's result formatting and
+metadata; retry-only delivery controls do not reformat the retained response.
+Reusing the key with a different effect or scope fails with
+`OPERATION_KEY_CONFLICT`. If the admitted outcome cannot be proven, or the
+retained job/result is no longer available, the call fails closed with
+`OPERATION_OUTCOME_UNKNOWN` or `OPERATION_RESULT_UNAVAILABLE`; it does not
+spawn a replacement. This is not a cross-restart exactly-once guarantee.
 
 ### run_task
 
@@ -541,9 +585,26 @@ Statuses are `["terminated", "killed", "exited", "terminating", "not_found"]`.
 
 ### read_output
 
-Inputs: `"output_ref"`, `"stream"`, `"offset"`, `"limit"`.
+Inputs: `"output_ref"`, `"stream"`, `"offset"`, `"limit"`, `"query"`,
+`"max_matches"`, `"context_bytes"`.
 
 Annotations: `{"title":"Read output","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`.
+
+Without `query`, paging behavior and result shape remain unchanged. With a
+non-empty `query`, `read_output` performs a case-sensitive UTF-8 literal
+search over only the currently retained bytes of the one resolved stdout/stderr
+stream. Query mode ignores paging `offset`/`limit`; `query` is limited to
+256 characters, `max_matches` defaults to 20 and is bounded to 1-100, and
+`context_bytes` defaults to 64 and is bounded to 0-1024.
+
+Query results contain bounded `matches` with absolute stream byte `offset`,
+absolute `excerpt_start_offset`, and a bounded decoded `excerpt`. They also
+report `matches_truncated`, `retained_search_complete`,
+`retained_start_offset`, and dropped-byte facts. When older bytes have already
+been dropped, `history_dropped=true` and warnings explicitly state that a miss
+covers retained bytes only; it is not proof that the query never appeared in
+dropped history. Search remains isolated to the resolved stream and does not
+cross jobs, stdout/stderr, or persisted transcripts.
 
 ### git_status
 
@@ -699,11 +760,46 @@ credential/private-key value forms are rejected.
 
 ### antigravity_delegate
 
-Inputs: `"prompt"`, `"mode"`, `"timeout_seconds"`, `"retry_transient"`.
+Inputs: `"prompt"`, `"mode"`, `"delegate_mode"`, `"guidance_step"`, `"guidance_session"`, `"timeout_seconds"`, `"retry_transient"`.
 
 Annotations: `{"title":"Delegate to Antigravity","readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}`.
 
-Runs one bounded host-side Antigravity CLI task in a temporary detached Git
+By default, `delegate_mode="host"` runs installed AGY directly from the real
+selected project, including dirty/WIP checkouts, without a sandbox or a
+temporary delegate worktree. It requests auto-approved tool permissions via
+`--dangerously-skip-permissions --mode accept-edits`; current user configuration is
+preserved, with KDE/Wayland GUI environment recovered from the user manager.
+This mode has the user's host filesystem, network and GUI authority. Edits are
+not automatically rolled back; automatic transient retries are rejected because
+they could repeat external side effects. Delegation uses the retained job
+registry: the MCP call normally returns `status="running"` and a `session_id`
+quickly, even when AGY will execute for minutes. Call `job_status` with the
+returned `session_id` and original `context_id` to obtain terminal `task_ok`
+and `agent_status`; use `job_output` or `read_output` for detailed output.
+A process exit code of zero with an agent-reported ERROR is a failed task.
+`kill_session` or `job_cancel` can stop the process, and the watchdog enforces
+`timeout_seconds` up to 3600. Host-side changes already made are not undone.
+
+For on-screen UI help, set `guidance_step=true` and `mode=verify` (or
+`read_only`). This launches host AGY (without `--sandbox`) under the same
+user account using `gemini-3.8-flash-low --effort low`, with a 120-second cap.
+It uses an **untracked, dedicated host guidance directory**, not a Git
+worktree, without touching the selected project's WIP. AGY's workspace-local
+`.agents/hooks.json` enforces a hard `PreToolUse` allowlist. Only a wrapper
+around installed Shotguide status/capture/show and image reads are allowed.
+Mouse/keyboard injection, window management, arbitrary shell, web browsing,
+file writes and unrelated tools are denied (independently of the prompt).
+The wrapper produces a baseline and a time-critical overlay screenshot,
+draws an arrow and text in the same Shotguide operation, and checks the
+real screenshot pixels for both. `job_status` returns `guidance_evidence`
+with `count` and `visual_confirmed`; absence of evidence means
+`task_ok=false` even when AGY returned SUCCESS. This is **one UI step**:
+the user retains control of the mouse and advances the UI, and ChatGPT
+can issue the next `guidance_step` after seeing the changed screen.
+No global AGY hooks/settings or other DevMCP tools are changed.
+
+`delegate_mode="isolated"` retains the previous behavior, running one
+bounded host-side Antigravity CLI task in a temporary detached Git
 worktree at the selected project's current HEAD. It has its own delegation-specific worktree and validation constraints rather than the retired per-command capability policy. The live checkout must
 have no tracked or staged changes; untracked files are not copied into the
 delegate worktree. Sensitive tracked paths block delegation entirely.

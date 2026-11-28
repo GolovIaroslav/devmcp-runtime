@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import __version__
-from .errors import JsonRpcError
+from .errors import JsonRpcError, ToolFailure
 
 
 PROTOCOL_VERSION = "2025-11-25"
@@ -108,6 +108,25 @@ def dispatch_rpc(runtime: Any, request: dict[str, Any]) -> dict[str, Any] | None
         validate_rpc_envelope(request)
         method = request["method"]
         params = rpc_params(request)
+        # A notification can arrive late after a completed, non-tool RPC.
+        # Reserve every request ID within the same transport session, not only
+        # IDs of tools/call. Anonymous HTTP control calls have no session.
+        if (
+            isinstance(request_id, (str, int))
+            and not isinstance(request_id, bool)
+            and method != "tools/call"
+            and (
+                runtime.initialized
+                or method == "initialize"
+                or getattr(runtime, "transport", None) == "stdio"
+            )
+        ):
+            reserve = getattr(runtime, "reserve_rpc_request_id", None)
+            if callable(reserve):
+                try:
+                    reserve(request_id)
+                except ToolFailure as exc:
+                    raise JsonRpcError(-32600, exc.message, {"code": exc.code}) from exc
         if not runtime.initialized and method not in {
             "initialize",
             "ping",
